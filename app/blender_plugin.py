@@ -16,9 +16,14 @@ def enable_bundled_plugin():
             if name == 'photogrammetry_importer' or name.startswith('photogrammetry_importer.'):
                 del sys.modules[name]
     sys.path.insert(0, str(root))
-    # Enable only for this Blender process. ``persistent=True`` writes the
-    # bundled add-on into the user's Blender preferences and changes the
-    # default startup configuration after an export/open operation.
+    # The bundled addon reads its preferences during register(). Blender's
+    # public enable API only creates that entry when default_set=True, which
+    # would alter the user's saved addon list. Ensure the entry in memory,
+    # then enable it for this process without persisting the preference.
+    ensure = getattr(addon_utils, '_addon_ensure', None)
+    if ensure is None:
+        raise RuntimeError('This Blender version cannot create temporary addon preferences safely')
+    ensure('photogrammetry_importer')
     addon_utils.enable('photogrammetry_importer', default_set=False, persistent=False)
     if not bpy.context.preferences.addons.get('photogrammetry_importer'):
         raise RuntimeError('Could not enable bundled Photogrammetry Importer')
