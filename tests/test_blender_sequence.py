@@ -243,6 +243,11 @@ class ExportDialogTests(unittest.TestCase):
         finally:
             task.reject(); manual.reject()
             task.deleteLater(); manual.deleteLater(); self.app.processEvents()
+class BlenderProcessIsolationTests(unittest.TestCase):
+    def test_bundled_addon_is_not_persisted_to_user_preferences(self):
+        source = (ROOT / 'app/blender_plugin.py').read_text(encoding='utf-8')
+        self.assertIn('persistent=False', source)
+        self.assertNotIn('persistent=True)', source)
 
 
 if __name__ == '__main__':
