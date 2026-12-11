@@ -290,6 +290,9 @@ class IntegrationTests(unittest.TestCase):
             for gpu, device in ((True, 'cuda:2'), (False, 'cpu')):
                 args = worker_args(Options(backend='vggt-omega', gpu_index=2, use_gpu=gpu), 'images', 'out')
                 self.assertEqual(args[args.index('--device') + 1], device)
+                self.assertEqual(args[args.index('--overlap') + 1], '6')
+                high = worker_args(Options(backend='vggt-omega', solver_quality='high'), 'images', 'out')
+                self.assertEqual(high[high.index('--overlap') + 1], '10')
 
     def test_vggt_progress_has_no_sift_or_ba_and_has_live_frame_counts(self):
         options = Options(backend='vggt-omega', input_type='image_sequence')

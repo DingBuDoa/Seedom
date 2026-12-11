@@ -13,11 +13,25 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
 import numpy as np
-from vggt_geometry import fit_camera_similarity
+from vggt_geometry import (fit_camera_similarity, boundary_correction,
+                           blend_boundary_correction, camera_center)
 from vggt_worker import larger_overlap, registration_points, run
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_boundary_correction_is_exact_at_seam_and_fades_out(self):
+        old = np.column_stack((np.eye(3), [2., 0., 0.]))
+        source = np.column_stack((np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]),
+                                  [-1., 0.5, 0.]))
+        rotation, translation = boundary_correction(source, old)
+        corrected = blend_boundary_correction(source, rotation, translation, 1.)
+        np.testing.assert_allclose(corrected, old, atol=1e-10)
+        faded = blend_boundary_correction(source, rotation, translation, .5)
+        self.assertGreater(np.linalg.norm(camera_center(faded) - camera_center(source)), 0.)
+        self.assertLess(np.linalg.norm(camera_center(faded) - camera_center(old)),
+                        np.linalg.norm(camera_center(source) - camera_center(old)))
+        np.testing.assert_allclose(blend_boundary_correction(source, rotation, translation, 0.), source)
+
     def test_retry_overlap_grows_within_retained_history_and_leaves_new_frame(self):
         previous = dict.fromkeys(range(12, 32))
         shared = 4

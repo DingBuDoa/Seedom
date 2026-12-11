@@ -56,6 +56,10 @@ def profile(quality):
 def worker_args(options, images, output):
     source, checkpoint = locate_assets()
     resolution, window = profile(options.solver_quality)
+    # More shared context reduces a visible gauge correction at batch seams.
+    # Keep at least half a window for new frames so 8 GB cards do not degrade
+    # into one-frame inference batches.
+    overlap = min(max(4, int(getattr(options, 'overlap', 15))), max(4, window // 2))
     from paths import APP
     # The embedded Python ignores PYTHONPATH and the script directory.
     bootstrap = (f"import runpy,sys; sys.path.insert(0,{str(APP)!r}); "
@@ -65,4 +69,5 @@ def worker_args(options, images, output):
             '--images', str(images), '--output', str(output),
             '--device', f'cuda:{options.gpu_index}' if options.use_gpu else 'cpu',
             '--resolution', str(resolution), '--window', str(window),
+            '--overlap', str(overlap),
             '--color', '1' if options.color else '0']

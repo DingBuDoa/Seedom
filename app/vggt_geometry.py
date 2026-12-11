@@ -154,6 +154,53 @@ def transform_camera(extrinsic, scale, rotation, translation):
     return output
 
 
+def camera_center(extrinsic):
+    """Return the world-space center of an OpenCV camera-from-world pose."""
+    return -extrinsic[:3, :3].T @ extrinsic[:3, 3]
+
+
+def quaternion_matrix(quaternion):
+    """Convert a wxyz quaternion to a 3x3 rotation matrix."""
+    w, x, y, z = np.asarray(quaternion, np.float64)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def rotation_power(rotation, weight):
+    """Interpolate a world rotation from identity to ``rotation``."""
+    weight = float(np.clip(weight, 0., 1.))
+    if weight <= 0:
+        return np.eye(3)
+    if weight >= 1:
+        return np.asarray(rotation, np.float64)
+    quaternion = rotation_quaternion(rotation)
+    if quaternion[0] < 0:
+        quaternion = -quaternion
+    quaternion = np.array([1., 0., 0., 0.]) * (1. - weight) + quaternion * weight
+    quaternion /= max(np.linalg.norm(quaternion), 1e-12)
+    return quaternion_matrix(quaternion)
+
+
+def boundary_correction(source_camera, target_camera):
+    """World-space correction that maps an aligned seam pose to its old pose."""
+    source_camera, target_camera = np.asarray(source_camera), np.asarray(target_camera)
+    source_rotation, target_rotation = source_camera[:3, :3], target_camera[:3, :3]
+    rotation = target_rotation.T @ source_rotation
+    translation = camera_center(target_camera) - rotation @ camera_center(source_camera)
+    return rotation, translation
+
+
+def blend_boundary_correction(camera, rotation, translation, weight):
+    """Apply a decaying seam correction to a camera pose."""
+    weight = float(np.clip(weight, 0., 1.))
+    if weight <= 0:
+        return np.array(camera, dtype=np.float64, copy=True)
+    return transform_camera(camera, 1., rotation_power(rotation, weight), weight * translation)
+
+
 def rotation_quaternion(matrix):
     """Stable wxyz quaternion, including 180-degree rotations (COLMAP convention)."""
     r = np.asarray(matrix, np.float64)

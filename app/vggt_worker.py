@@ -10,7 +10,8 @@ import numpy as np
 
 from json_store import atomic_write_json
 from vggt_geometry import (ModelWriter, load_images, depth_grid, fit_camera_similarity,
-                           transform_camera)
+                           transform_camera, boundary_correction,
+                           blend_boundary_correction, rotation_power)
 from workload import image_sort_key, IMAGE_EXTENSIONS
 
 
@@ -118,9 +119,11 @@ def run(args):
     model = model.eval().to(device)
     del state
     gc.collect()
-    print(f'[VGGT] images={len(files)}, resolution={args.resolution}, window={args.window}, overlap=4', flush=True)
+    requested_overlap = int(getattr(args, 'overlap', 4))
+    overlap = min(max(2, requested_overlap), args.window - 1)
+    print(f'[VGGT] images={len(files)}, resolution={args.resolution}, window={args.window}, '
+          f'overlap={overlap}', flush=True)
     print('[VGGT] 多批结果是局部预测加重叠对齐，尚无全局 BA 或回环优化。建议先测试单镜头短片。', flush=True)
-    overlap = 4
     preferred_overlap, stable_alignments, alignment_retries = overlap, 0, 0
     anchor = None
     tried_anchors = set()
@@ -162,6 +165,8 @@ def run(args):
             shared = accepted - start
             shared_positions = [j for j, index in enumerate(batch_indices) if index < accepted]
             scale, rotation, translation = 1., np.eye(3), np.zeros(3)
+            transition_rotation, transition_translation = np.eye(3), np.zeros(3)
+            transition_frames = 0
             if shared:
                 source_points, target_points = [], []
                 for j in shared_positions:
@@ -199,6 +204,17 @@ def run(args):
                     del depths, confidence, rgb, grids, cameras, intrinsics
                     continue
                 cameras = aligned
+                # Keep the already-exported overlap authoritative, then ease
+                # the boundary correction into the new frames. The old code
+                # applied the whole batch transform to frame ``accepted``;
+                # even a small residual on the last shared frame became a
+                # visible one-frame jump. This correction affects only the
+                # new side of the seam and decays over a short transition.
+                last_shared_position = shared_positions[-1]
+                last_shared_index = batch_indices[last_shared_position]
+                transition_rotation, transition_translation = boundary_correction(
+                    cameras[last_shared_position], previous[last_shared_index]['camera'])
+                transition_frames = min(8, max(1, end - accepted))
                 stable_alignments = stable_alignments + 1 if error < .04 else 0
                 preferred_overlap = max(overlap, shared // 2) if stable_alignments >= 2 else max(overlap, shared)
                 if stable_alignments >= 2:
@@ -211,11 +227,18 @@ def run(args):
             for j, (points, valid, pixels) in enumerate(grids):
                 points = scale * (points @ rotation.T) + translation
                 index = batch_indices[j]
+                camera = cameras[j]
+                if shared and index >= accepted:
+                    weight = max(0., 1. - (index - accepted) / transition_frames)
+                    camera = blend_boundary_correction(
+                        camera, transition_rotation, transition_translation, weight)
+                    points = (points @ rotation_power(transition_rotation, weight).T
+                              + weight * transition_translation)
                 # With an OOM-reduced window some retained frames are shared.
                 # Keep their already-exported poses rather than replacing them
                 # with this window's slightly different overlap predictions.
                 if index >= accepted:
-                    previous[index] = dict(points=points, valid=valid, camera=cameras[j])
+                    previous[index] = dict(points=points, valid=valid, camera=camera)
                 if index < accepted:
                     old = previous[index]
                     old['points'] = registration_points(points, cameras[j], old['camera'])
@@ -227,7 +250,7 @@ def run(args):
                 indices = indices[:max(0, 250000 - writer.points)]
                 y, x = (axis[indices] for axis in pixels)
                 colors = rgb[j, y, x] if args.color else np.full((len(x), 3), 200, dtype=np.uint8)
-                writer.add_frame(files[index].name, cameras[j], geometry[j], intrinsics[j],
+                writer.add_frame(files[index].name, camera, geometry[j], intrinsics[j],
                                  points[indices], colors, (x, y))
             accepted, batches = end, batches + 1
             tried_anchors = {anchor} if anchor is not None else set()
@@ -247,8 +270,10 @@ def run(args):
         raise ValueError('VGGT 有效深度点不足，无法生成可用模型。')
     atomic_write_json(Path(args.output) / 'vggt-report.json', dict(
         metrics=metrics, device=str(device), window=args.window, resolution=args.resolution,
-        batches=batches, overlap=overlap, alignments=alignments, alignment_method='camera-anchored-depth-scale',
+        batches=batches, overlap=overlap, requested_overlap=requested_overlap,
+        alignments=alignments, alignment_method='camera-anchored-depth-scale',
         alignment_retries=alignment_retries, adaptive_overlap=True,
+        boundary_transition_frames=8,
         registration_context='rolling-depth-proxy-fixed-exported-poses',
         peak_gpu_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else None,
         mapping_wall_seconds=time.perf_counter() - started,
@@ -265,6 +290,7 @@ def main():
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--resolution', type=int, choices=(256, 384, 512), default=512)
     parser.add_argument('--window', type=int, choices=range(5, 25), default=12)
+    parser.add_argument('--overlap', type=int, choices=range(2, 24), default=4)
     parser.add_argument('--color', type=int, choices=(0, 1), default=1)
     args = parser.parse_args()
     try:

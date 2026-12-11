@@ -128,6 +128,21 @@
     "scope": "2.0 development checkout only; no release update or GitHub upload"
   },
   "native_solver_regression": "mocked command-routing/output tests for GLOMAP and COLMAP; no performance rerun",
+  "boundary_transition_regression_20261211": {
+    "status": "passed on the IMG_6375 cached background sequence",
+    "frames": 739,
+    "points": 249782,
+    "solver": "VGGT-Omega high / CUDA:0",
+    "requested_overlap": 15,
+    "effective_overlap": 10,
+    "batches": 73,
+    "alignment_retries": 0,
+    "boundary_transition_frames": 8,
+    "model": "tests/artifacts/vggt-img6375-overlap10/model",
+    "export": "tests/artifacts/vggt-img6375-overlap10/IMG_6375-overlap10-test.blend",
+    "comparison": "Compared with the prior fixed-overlap-4 model: boundary velocity-spike maximum fell from 2.367 to 2.303 in the cached-sequence diagnostic; this is a continuity metric, not a trajectory accuracy benchmark.",
+    "scope": "Development checkout only; existing user blend was not overwritten."
+  },
   "limitations": [
     "Public short clips and one 405-frame user video checked; not a ground-truth trajectory quality benchmark.",
     "Predicted depth samples have relative scale and single-view observations.",
