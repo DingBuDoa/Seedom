@@ -42,6 +42,7 @@ from json_store import atomic_write_json
 from task_storage import restore_jobs
 from task_progress import live_remaining
 from system_actions import execute_power_action, power_action_label
+import notify
 
 SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 SOLVERS = {'fastmap': 'FastMap', 'glomap-gpu': 'GLOMap · GPU', 'glomap-cpu': 'GLOMap · CPU', 'glomap': 'GLOMap'}
@@ -900,6 +901,24 @@ class MainWindow(QMainWindow):
             else:
                 self.restore_settings_controls()
         self.pages.setCurrentIndex(index)
+
+    def notify_task_finished(self, iid, result):
+        """Announce a finished task in the Windows notification area."""
+        try:
+            job = self.tasks.snapshot().get(iid, {})
+            name = job.get('name') or Path(result.get('source', '')).stem or '任务'
+            metrics = result.get('metrics') or {}
+            details = []
+            if metrics.get('registered_images'):
+                details.append(f"{metrics['registered_images']} 帧注册")
+            if metrics.get('points'):
+                details.append(f"{metrics['points']:,} 点")
+            if metrics.get('mean_reprojection_error_px') is not None:
+                details.append(f"误差 {metrics['mean_reprojection_error_px']:.3f} px")
+            notify.notify(int(self.winId()), '拾点VFX · 任务完成',
+                          f"{name}\n{' · '.join(details) if details else '点云已生成'}")
+        except Exception:                 # a notification must never break the queue
+            pass
 
     def settings_state(self):
         """Settings-page values, comparable with the state last loaded or saved."""
@@ -1876,6 +1895,8 @@ class MainWindow(QMainWindow):
                     if event.get('state') == '完成':
                         self.progress.setRange(0, 1000); self.progress.setValue(1000)
                     self.progress_note.setText(event.get('state', ''))
+                if event.get('state') == '完成':
+                    self.notify_task_finished(iid, event.get('result') or {})
                 if 'result' in event:
                     result = event['result']; job = self.tasks.snapshot().get(iid, {})
                     report = result_report(result)
