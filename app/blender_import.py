@@ -42,6 +42,34 @@ def read_model(model):
     return cameras, images
 
 
+def copy_scene_render_settings(source, target):
+    """Copy scalar render settings from Blender's startup scene.
+
+    ``bpy.data.scenes.new`` uses Blender's internal defaults, which can differ
+    from the user's New Project scene (notably Cycles samples and device). Keep
+    those preferences in the generated file while leaving collections and
+    objects isolated from the user's startup scene.
+    """
+    for owner_name in ('render', 'cycles', 'view_settings'):
+        source_owner = getattr(source, owner_name, None)
+        target_owner = getattr(target, owner_name, None)
+        if source_owner is None or target_owner is None:
+            continue
+        for prop in source_owner.bl_rna.properties:
+            identifier = prop.identifier
+            # This is a transient viewport state; setting it from background
+            # mode calls Blender's UI redraw callback with no context area.
+            if identifier in {'rna_type', 'preview_pause'} or prop.is_readonly:
+                continue
+            try:
+                value = getattr(source_owner, identifier)
+                if isinstance(value, (bool, int, float, str)):
+                    setattr(target_owner, identifier, value)
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                # Blender versions expose slightly different render settings.
+                continue
+
+
 def intrinsics(camera):
     kind, width, height, parameters = camera
     if kind in ('SIMPLE_PINHOLE', 'SIMPLE_RADIAL', 'RADIAL', 'SIMPLE_RADIAL_FISHEYE', 'RADIAL_FISHEYE'):
@@ -69,7 +97,10 @@ def import_model(model, output, fps, as_mesh=True, suppress_warnings=True,
         raise ValueError('Model has no registered cameras')
     # Preserve this Blender installation's preferences, but build a fresh scene.
     old_scenes = list(bpy.data.scenes)
+    template_scene = bpy.context.scene or (old_scenes[0] if old_scenes else None)
     scene = bpy.data.scenes.new(scene_name('Camera Reconstruction', '相机重建'))
+    if template_scene is not None:
+        copy_scene_render_settings(template_scene, scene)
     bpy.context.window.scene = scene
     for old_scene in old_scenes: bpy.data.scenes.remove(old_scene)
     for obj in list(scene.objects):

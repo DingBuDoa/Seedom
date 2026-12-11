@@ -250,6 +250,11 @@ class BlenderProcessIsolationTests(unittest.TestCase):
         self.assertIn('persistent=False', source)
         self.assertNotIn('persistent=True)', source)
 
+    def test_importer_copies_new_project_render_settings_before_overriding_timeline(self):
+        source = (ROOT / 'app/blender_import.py').read_text(encoding='utf-8')
+        self.assertIn('copy_scene_render_settings(template_scene, scene)', source)
+        self.assertIn("('render', 'cycles', 'view_settings')", source)
+
 
 if __name__ == '__main__':
     unittest.main()
