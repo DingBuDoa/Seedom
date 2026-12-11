@@ -39,7 +39,7 @@ def comparable(sample, backend, hardware_key, settings, workload):
         return False
     if sample.get('backend') != backend or sample.get('hardware_key') != hardware_key or sample.get('settings') != settings:
         return False
-    if backend in ('fastmap', 'glomap-gpu', 'glomap-cuda', 'glomap-segmented-cuda',
+    if backend in ('glomap-gpu', 'glomap-cuda', 'glomap-segmented-cuda',
                    'colmap-global-cuda', 'vggt-omega-cuda') and sample.get('gpu_solver_active') is not True:
         return False
     for key in ('frames', 'seconds'):

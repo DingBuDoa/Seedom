@@ -57,8 +57,7 @@ SOLVERS = {'glomap-gpu': 'GLOMAP · 完整流程（CUDA）',
            'glomap-segmented-cpu': 'GLOMAP · 分段变焦（实验性 · CPU）',
            'colmap-global-cpu': 'COLMAP · Global Mapper（CPU）',
            'colmap-global-cuda': 'COLMAP · Global Mapper（CUDA）',
-           'colmap-cpu': 'COLMAP · Global Mapper（CPU）',
-           'fastmap': 'COLMAP · Global Mapper（旧任务已迁移）'}
+           'colmap-cpu': 'COLMAP · Global Mapper（CPU）'}
 
 
 class DetailValueLabel(QLabel):

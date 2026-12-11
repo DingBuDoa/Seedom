@@ -169,7 +169,7 @@ class RecoveryHealthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'settings.json').write_text('[]', encoding='utf-8')
             window = MainWindow(config_dir=directory, background=False)
-            try: self.assertEqual(window.defaults.backend, 'fastmap')
+            try: self.assertEqual(window.defaults.backend, 'vggt-omega')
             finally: window.poller.stop(); window.deleteLater(); self.app.processEvents()
 
     def test_library_ignores_bad_nested_paths_and_keeps_valid_ones(self):

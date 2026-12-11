@@ -56,7 +56,7 @@ def main():
         (destination / name).mkdir(exist_ok=True)
     settings = asdict(Options())
     settings.update(python='runtime/python/python.exe', output_root='output',
-                    backend_label=SOLVER_CHOICES['fastmap'], blender_fps=30,
+                    backend_label=SOLVER_CHOICES['vggt-omega'], blender_fps=30,
                     blender_frame_start_offset=0,
                     blender_point_radius=.005, blender_point_size_revision=2, log_retention_days=0)
     write_json(destination / 'config/settings.json', settings)
@@ -73,13 +73,13 @@ def main():
 
 ## 运行环境
 
-- Windows 10 / 11 x64，兼容的 NVIDIA 显卡和显卡驱动。FastMap 使用 PyTorch CUDA；特征提取与匹配也使用 GPU。
+- Windows 10 / 11 x64，兼容的 NVIDIA 显卡和显卡驱动。VGGT-Omega 使用 PyTorch CUDA；GLOMAP 的特征、匹配和几何阶段按运行库配置使用 CPU / GPU。
 - 生成 `.blend` 文件需要另行安装 Blender **4.0 或更新版本**。软件启动时会自动缓存检测到的 Blender 版本；添加任务时在 Blender 区域选择版本，无需单独的版本选择窗口。已验证过本机 Blender 4.2 与 5.2；其他版本可能存在差异。
 - 首次检测环境或 Blender 版本可能需要等待几秒。运行时保留整个软件文件夹，移动前关闭正在执行的任务。
 
 ## 使用
 
-1. 添加视频任务，选择 **FastMap-更高速度** 或 **GLOMap-更高精度**。
+1. 添加视频任务，选择 **VGGT-Omega** 或 **GLOMAP**。
 2. 设置帧率、处理分辨率、可选 JPG 序列帧，以及是否自动生成 Blender 文件和导出起始帧偏移（例如偏移 30 时，相机轨迹、背景与合成器从第 31 帧开始）。
 3. 点击“开始队列”，按列表执行顺序运行；用上下箭头调整尚未执行的任务。
 4. 完成后打开结果，或选择点云结果生成 Blender 文件。
@@ -103,7 +103,7 @@ output/
 ## 文件夹
 
 - `app/`：软件源码及 Blender 导出脚本。
-- `runtime/`：独立 Python、PySide6 / Qt、PyTorch CUDA、COLMAP、GLOMap、FastMap 和 FFmpeg。
+- `runtime/`：独立 Python、PySide6 / Qt、PyTorch CUDA、COLMAP、GLOMAP 和 FFmpeg。
 - `photogrammetry_importer/`：随包摄影测量插件。
 - `config/`：默认设置、任务队列、项目记录和依赖版本信息。
 - `output/` 与 `logs/`：首次使用后存放输出和软件日志。
@@ -111,7 +111,7 @@ output/
 发行包使用干净的默认配置，没有个人路径、历史任务、项目、视频素材、测试输出或开发备份。开源项目版本和地址见软件“关于”及 `THIRD_PARTY_NOTICES.md`。文件校验清单见 `RELEASE-MANIFEST.json`。
 '''
     (destination / 'README.md').write_text(readme, encoding='utf-8')
-    notices = f'# {APP_NAME} {APP_VERSION} · 第三方项目\n\n各组件遵循其各自许可。随包源码、Python 包元数据以及 FFmpeg / FastMap 原有许可文件均予以保留。以下为项目来源与版本索引；不替代组件附带的许可文本。\n\n'
+    notices = f'# {APP_NAME} {APP_VERSION} · 第三方项目\n\n各组件遵循其各自许可。随包源码、Python 包元数据以及 FFmpeg 原有许可文件均予以保留。以下为项目来源与版本索引；不替代组件附带的许可文本。\n\n'
     for name, version, purpose, url in OPEN_SOURCE_PROJECTS:
         notices += f'- **{name}**：{version}；{purpose}。项目：{url}\n'
     notices += '\n其他运行依赖的版本见 `config/runtime-requirements.txt`；Python 包的许可及来源保留在 `runtime/python/Lib/site-packages/` 的包目录和 `.dist-info` 中。PySide6 / Qt 来源：https://www.qt.io/qt-for-python ，Python 来源：https://www.python.org/ ，PyTorch 来源：https://pytorch.org/ 。\n'

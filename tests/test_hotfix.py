@@ -17,7 +17,7 @@ class HotfixTests(unittest.TestCase):
     def fixture(self, directory):
         target, package = Path(directory) / 'installed', Path(directory) / 'patch'
         for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe',
-                     'runtime/fastmap/fastmap/container.py', 'config/settings.json', 'output/project/user.blend'):
+                     'config/settings.json', 'output/project/user.blend'):
             file = target / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(b'user-owned-data')

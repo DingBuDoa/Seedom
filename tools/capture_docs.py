@@ -15,9 +15,9 @@ app = QApplication([])
 configure_application(app)
 with tempfile.TemporaryDirectory() as directory:
     window = MainWindow(config_dir=directory, background=False)
-    for name, backend, scale in [('庭院环绕 · 示例', 'fastmap', .5),
+    for name, backend, scale in [('庭院环绕 · 示例', 'vggt-omega', 1),
                                   ('建筑立面 · 示例', 'glomap', .8),
-                                  ('桌面物体 · 示例', 'fastmap', 1)]:
+                                  ('桌面物体 · 示例', 'vggt-omega', 1)]:
         window.tasks.add(Path('C:/PointStudio-Demo/素材') / (name.split(' · ')[0] + '.mp4'),
                          Options(backend=backend, fps=10, image_scale=scale), name)
     window.rebuild_rows()

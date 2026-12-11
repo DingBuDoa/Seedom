@@ -120,8 +120,7 @@ def validate_package(package, current_version=None):
                      or name == 'config/runtime-manifest.json'
                      or (bool(path.parts) and path.parts[0] == 'app' and path.suffix in ('.py', '.svg'))
                      or (bool(path.parts) and path.parts[0] == 'photogrammetry_importer' and path.suffix == '.py')
-                     or name == 'runtime/fastmap/fastmap/optimization_profiles.json'
-                     or (path.parent == PurePosixPath('runtime/fastmap/fastmap') and path.suffix == '.py'))
+                     )
         if not permitted or name.casefold() in seen:
             raise ValueError(f'Unexpected patch destination: {name}')
         seen.add(name.casefold())
@@ -145,8 +144,7 @@ def apply(package, target):
     manifest = validate_package(package, version(target))
     patch_version = manifest['version']
     entries = sorted(manifest['files'], key=lambda entry: entry['path'] == 'app/app_info.py')
-    for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe',
-                 'runtime/fastmap/fastmap/container.py'):
+    for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe'):
         if not safe_path(target, name).is_file():
             raise ValueError(f'Not a complete Seedom installation: missing {name}')
     for entry in entries:

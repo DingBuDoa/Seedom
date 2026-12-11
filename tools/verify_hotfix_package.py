@@ -47,7 +47,6 @@ def verify():
             'app/launch.py': b'# baseline launcher',
             'app/app_info.py': b"APP_VERSION = '1.0.1'\n",
             'runtime/python/python.exe': b'fixture only, never executed',
-            'runtime/fastmap/fastmap/container.py': b'# baseline container',
             'config/settings.json': b'{"user": "preserved"}',
             'output/user-project/user.blend': b'user project preserved',
         }

@@ -46,7 +46,7 @@ def settings_signature(options):
         from vggt_runtime import profile, UPSTREAM_REVISION
         values.update(vggt_profile=list(profile(options.solver_quality)),
                       vggt_revision=UPSTREAM_REVISION, color=options.color)
-    elif options.backend in ('fastmap', 'glomap'):
+    elif options.backend == 'glomap':
         values['color'] = options.color
         from solver_quality import OPTIMIZATION_REVISION
         values.update(solver_quality=options.solver_quality, optimization_revision=OPTIMIZATION_REVISION)

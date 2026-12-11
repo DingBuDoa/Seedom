@@ -1,14 +1,27 @@
-"""Read solver presets without importing PyTorch into the desktop process."""
-import json
-from paths import FASTMAP
+"""Native solver presets used by the current reconstruction routes."""
 
-_data = json.loads((FASTMAP / 'fastmap/optimization_profiles.json').read_text(encoding='utf-8'))
-OPTIMIZATION_REVISION = _data['revision']
-SOLVER_PROFILES = _data['profiles']
+OPTIMIZATION_REVISION = 'native-solver-budget-v1'
+SOLVER_PROFILES = {
+    'high': {
+        'title': '高 · 更充分优化', 'max_iterations': 30000,
+        'max_seconds': 180, 'epipolar_seconds': 1200,
+        'relative_tolerance': 0.0001, 'patience': 1000,
+    },
+    'balanced': {
+        'title': '中 · 平衡速度与精度', 'max_iterations': 15000,
+        'max_seconds': 90, 'epipolar_seconds': 600,
+        'relative_tolerance': 0.0005, 'patience': 500,
+    },
+    'fast': {
+        'title': '低 · 更快结束', 'max_iterations': 5000,
+        'max_seconds': 45, 'epipolar_seconds': 240,
+        'relative_tolerance': 0.002, 'patience': 250,
+    },
+}
 
 
 def quality_note(profile):
     limits = SOLVER_PROFILES[profile]
-    return (f"FastMap 每步最多 {limits['max_iterations']:,} 次 / {limits['max_seconds']} 秒，"
-            f"极线优化整体预算 {limits['epipolar_seconds'] // 60} 分钟；改善过小时提前结束。"
-            '这是计算预算，不保证轨迹质量；COLMAP 使用 Ceres 停止条件。')
+    return (f"求解预算：最多 {limits['max_iterations']:,} 次迭代 / {limits['max_seconds']} 秒；"
+            f"整体优化预算 {limits['epipolar_seconds'] // 60} 分钟。"
+            '这是停止条件，不保证轨迹质量；原生求解器仍按自身收敛条件结束。')

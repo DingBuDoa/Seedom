@@ -26,4 +26,4 @@ VGGT-Omega 的上游源码、模型权重及适用输出受 **FAIR Noncommercial
 
 ## 历史组件
 
-[FastMap](https://github.com/pals-ttic/fastmap) 0.1 的本地适配源码及原有许可保留在 `runtime/fastmap/`，用于历史代码参考。它已不再是 2.0 新任务的可选求解器。COLMAP 原生动态焦距研究的保留范围见 [研究归档](docs/COLMAP-RESEARCH-ARCHIVE.md)。
+1.X 的 FastMap 依赖和旧 Tk 界面不再包含在 2.0 源码或发行运行时中。1.X 分支仍保留其原有许可与实现，供旧版本维护使用。COLMAP 原生动态焦距研究的保留范围见 [研究归档](docs/COLMAP-RESEARCH-ARCHIVE.md)。

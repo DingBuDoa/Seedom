@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from paths import (ROOT, APP, FASTMAP, PYTHON, OUTPUTS, BINARY_DIRS,
+from paths import (ROOT, APP, PYTHON, OUTPUTS, BINARY_DIRS,
                    DEV_COLMAP, DEV_COLMAP_CUDA, RUNTIME_COLMAP, RUNTIME_COLMAP_CUDA,
                    DEV_GLOMAP, DEV_GLOMAP_CUDA, RUNTIME_GLOMAP, RUNTIME_GLOMAP_CUDA,
                    DEV_LEGACY_COLMAP, RUNTIME_LEGACY_COLMAP,
@@ -82,9 +82,8 @@ class Options:
         for key in ('python', 'output_root'):
             if not isinstance(getattr(self, key), str) or not getattr(self, key).strip():
                 raise ValueError(f'{key} 路径不能为空')
-        # ``fastmap`` is retained only as a migration alias.  New tasks can
-        # select VGGT-Omega or standalone legacy GLOMAP. Explicit COLMAP
-        # options remain readable for historical tasks and archived research.
+        # Migrate old task records to GLOMAP. New tasks expose only VGGT-Omega
+        # and GLOMAP; explicit COLMAP options remain readable for research.
         if self.backend == 'fastmap':
             self.backend = 'glomap'
             self.rotation_only = False
@@ -101,7 +100,7 @@ class Options:
         if self.input_type == 'image_sequence' and self.export_sequence:
             raise ValueError('图像序列输入不需要再次导出序列帧。')
         if self.rotation_only:
-            raise ValueError('低视差仅旋转保护已随 FastMap 移除，请使用普通重建。')
+            raise ValueError('低视差仅旋转保护已移除，请使用普通重建。')
         if not isinstance(self.solver_quality, str) or self.solver_quality not in SOLVER_PROFILES:
             raise ValueError('未知计算精度')
         if not 0 <= self.fps <= 240 or not 256 <= self.max_size <= 16384 or not 1 <= self.overlap <= 200:
@@ -277,32 +276,6 @@ class Pipeline:
                 'colmap_cpu_fallback',
                 '当前 COLMAP 的 Ceres 未编译 CUDA/cuDSS，Bundle Adjustment 已回退到 CPU；任务会继续，但显卡不会参与该阶段。',
             )
-
-    def observe_fastmap_output(self, line):
-        if '[LOW_PARALLAX]' in line:
-            try:
-                payload = json.loads(line.split('[LOW_PARALLAX]', 1)[1].strip())
-                if payload.get('low'):
-                    self.warn_solver(
-                        'low_parallax',
-                        '检测到低视差/近似纯旋转运动；普通模式的点云深度可能不稳定，'
-                        '仅旋转模式会只输出相机旋转轨迹。',
-                    )
-            except (ValueError, TypeError, AttributeError):
-                pass
-        if not line.startswith('[POINTSTUDIO_OPTIMIZATION] '):
-            return
-        try:
-            event = json.loads(line.split(' ', 1)[1])
-            stage, reason = event['stage'], event['reason']
-            stages = {'rotation': '旋转对齐', 'translation': '位置对齐', 'distortion': '畸变优化', 'epipolar': '极线优化'}
-            reasons = {'iteration_limit': '迭代上限', 'time_limit': '单步时间预算',
-                       'stage_time_limit': '阶段总时间预算', 'nonfinite_loss': '数值异常保护'}
-            if stage in stages and reason in reasons:
-                self.warn_solver('optimization_limit_' + stage,
-                    f'FastMap {stages[stage]}触及{reasons[reason]}，已保留本步最佳有效参数，继续后续处理；请检查生成轨迹质量。')
-        except (ValueError, TypeError, KeyError):
-            return
 
     def verify_glomap_gpu(self):
         mapping_log = (self.log_dir / '04-glomap.log').read_text(encoding='utf-8')
@@ -495,8 +468,6 @@ class Pipeline:
                         self.observe_glomap_output(line)
                     elif label.startswith('04-colmap'):
                         self.observe_colmap_output(line)
-                    elif label == '04-fastmap':
-                        self.observe_fastmap_output(line)
                 exit_code = child.wait()
             finally:
                 try:
@@ -511,14 +482,6 @@ class Pipeline:
             if exit_code:
                 if worker_error:
                     raise RuntimeError(f'{worker_error} 日志：{log_path}')
-                if label == '04-fastmap':
-                    with log_path.open(encoding='utf-8') as stream:
-                        cuda_oom = any('CUDA out of memory' in line for line in stream)
-                    if cuda_oom:
-                        message = ('FastMap 显存不足。请关闭其他占用显存的程序，或在高级参数降低抽帧 FPS、SIFT 最大尺寸和相邻匹配范围；'
-                                   f'也可切换 GLOMAP CUDA/cuDSS。日志：{log_path}')
-                        self.emit('log', text=f'\n[显存不足] {message}\n')
-                        raise RuntimeError(message)
                 raise RuntimeError(f'{label} 失败，退出码 {exit_code}。日志：{log_path}')
         return time.perf_counter() - started
 

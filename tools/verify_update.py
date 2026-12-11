@@ -24,8 +24,7 @@ def verify(directory):
         package = stage_package(archive, document, temporary / 'cache', current_version=base)
         target = temporary / 'installation'
         owned = ('config/settings.json', 'config/task-queue.json', 'config/task-history.json', 'output/project/user.blend')
-        for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe',
-                     'runtime/fastmap/fastmap/container.py', *owned):
+        for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe', *owned):
             path = target / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b'preserve')
         (target / 'app/app_info.py').write_text(f"APP_VERSION = '{base}'\n", encoding='utf-8')
         first = apply(package, target)

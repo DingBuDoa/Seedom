@@ -14,7 +14,7 @@ with (LOGS / 'launcher.log').open('a',encoding='utf-8',buffering=1) as stream:
     sys.stdout = sys.stderr = stream
     try:
         if any(arg in ('--scene', '--video') or arg.startswith(('--scene=', '--video=')) for arg in sys.argv[1:]):
-            from AutoTracker_GUI import main
+            from cli import main
         else:
             from qt_app import main
         main()

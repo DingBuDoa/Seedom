@@ -52,9 +52,6 @@ import paths, PySide6, numpy, torch
 assert paths.ROOT == root
 for module in (paths, PySide6, numpy, torch):
     assert Path(module.__file__).is_relative_to(root), module.__file__
-sys.path.insert(0,str(root/'runtime/fastmap'))
-import fastmap.io, fastmap.memory_policy
-assert Path(fastmap.io.__file__).is_relative_to(root)
 assert torch.cuda.is_available()
 assert (torch.ones(1,device='cuda:0')+1).item()==2
 print('LOCAL_RUNTIME_PASS',sys.version.split()[0],PySide6.__version__,torch.__version__)

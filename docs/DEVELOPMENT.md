@@ -14,7 +14,7 @@ tools/                      历史打包、校验与维护工具
 runtime/                    本地运行库；二进制不进入 Git
 ```
 
-Git 仓库不包含 Python 解释器、Qt / CUDA DLL、原生求解器、FFmpeg 或模型权重，也不包含个人设置、任务队列、视频、计算缓存及导出的 Blender 工程。历史 `runtime/fastmap` 适配源码保留，但 2.0 的新任务入口只有 VGGT-Omega 与 GLOMAP。
+Git 仓库不包含 Python 解释器、Qt / CUDA DLL、原生求解器、FFmpeg 或模型权重，也不包含个人设置、任务队列、视频、计算缓存及导出的 Blender 工程。2.0 不再包含 1.X 的 FastMap 或 Tk 界面；1.X 维护分支独立保留旧实现。
 
 ## 两种本地布局
 

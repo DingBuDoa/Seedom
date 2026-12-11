@@ -53,8 +53,7 @@ def fixture(root, version='1.1.2', bases=None):
 
 
 def installation(root, version='1.1.1'):
-    for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe',
-                 'runtime/fastmap/fastmap/container.py', 'config/settings.json',
+    for name in ('Start.bat', 'app/launch.py', 'runtime/python/python.exe', 'config/settings.json',
                  'config/task-history.json', 'config/task-queue.json', 'output/project/user.blend'):
         file = root / name
         file.parent.mkdir(parents=True, exist_ok=True); file.write_bytes(b'user-data')

@@ -35,7 +35,7 @@ from app_info import DEFAULT_SOLVER, SOLVER_CHOICES, SOLVER_SELECTION_REVISION, 
 
 class SolverSelectionTests(unittest.TestCase):
     def test_cli_defaults_to_vggt_and_exposes_only_two_solvers(self):
-        import AutoTracker_GUI as cli
+        import cli
         for arguments, expected in (([], 'vggt-omega'), (['--backend', 'glomap'], 'glomap')):
             with patch.object(sys, 'argv', ['seedom', '--video', 'clip.mov', *arguments]), \
                  patch.object(cli, 'Pipeline') as pipeline, patch.object(cli, 'save_sample'), \
@@ -52,7 +52,7 @@ class SolverSelectionTests(unittest.TestCase):
         self.assertEqual(Options().backend, 'vggt-omega')
         self.assertEqual(DEFAULT_SOLVER, 'vggt-omega')
         self.assertEqual(list(SOLVER_CHOICES), ['vggt-omega', 'glomap'])
-        from AutoTracker_GUI import BACKENDS
+        from cli import BACKENDS
         self.assertEqual(list(BACKENDS.values()), ['vggt-omega', 'glomap'])
 
     def test_preference_migrates_once_then_preserves_selected_glomap(self):

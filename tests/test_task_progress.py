@@ -15,8 +15,7 @@ sys.path.insert(0, str(ROOT / 'app'))
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from tracker_core import Options, Pipeline
 from task_queue import TaskQueue
-from task_progress import TaskProgress, FASTMAP_STAGES, stage_plan, live_remaining
-from fastmap_progress import install_progress_reporting
+from task_progress import TaskProgress, stage_plan, live_remaining
 from estimate import prediction_range, phase_prediction_ranges, estimate_jobs
 from hardware import settings_signature
 from qt_app import MainWindow, configure_application
@@ -36,16 +35,16 @@ class ProgressTests(unittest.TestCase):
             tracker.observe(label, line)
 
     def test_stage_plans_follow_both_solvers_and_optional_outputs(self):
-        self.assertEqual(len(stage_plan(Options())), 21)
+        self.assertEqual(len(stage_plan(Options())), 6)
         self.assertEqual(len(stage_plan(Options(backend='glomap'))), 19)
         full = stage_plan(Options(export_sequence=True), blender=True)
-        self.assertEqual(len(full), 23)
-        self.assertEqual([key for key, _ in full][-3:], ['sequence', 'publish', 'blender'])
+        self.assertEqual(len(full), 7)
+        self.assertEqual([key for key, _ in full][-3:], ['analyze', 'publish', 'blender'])
         lean = dict(stage_plan(Options(camera_mode='pinhole', color=False)))
         self.assertNotIn('distortion', lean)
         self.assertNotIn('matrices', lean)
         self.assertNotIn('color', lean)
-        tracker = TaskProgress(Options(), lambda *args, **kwargs: None, blender=True)
+        tracker = TaskProgress(Options(backend='glomap'), lambda *args, **kwargs: None, blender=True)
         tracker.coarse(5, '导出 Blender TXT 和点云')
         self.assertEqual(tracker.key, 'export_txt')
         tracker.command('05-export-ply')
@@ -75,7 +74,7 @@ class ProgressTests(unittest.TestCase):
         tracker.observe('04-glomap', 'Reconstruction done in 109.491 seconds')
         self.assertEqual(tracker.key, 'write')
 
-    def test_real_glomap_and_fastmap_logs_replay_without_early_completion(self):
+    def test_real_glomap_logs_replay_without_early_completion(self):
         # Local fixtures are optional; deterministic cases above/below always run.
         glomap_log = ROOT / 'output/14/log/04-glomap.log'
         if glomap_log.exists():
@@ -86,35 +85,8 @@ class ProgressTests(unittest.TestCase):
             values = [event['overall'] for event in self.events]
             self.assertEqual(values, sorted(values))
             self.assertLess(max(values), 1)
-        fastmap_log = ROOT / 'output/1445/log/04-fastmap.log'
-        if fastmap_log.exists():
-            tracker = self.tracker()
-            self.feed(tracker, '04-fastmap', fastmap_log.read_text(encoding='utf-8').splitlines())
-            phases = {event['phase'] for event in self.events}
-            self.assertTrue({'read', 'distortion', 'focal', 'rotation', 'tracks', 'relative_t',
-                             'translation', 'epipolar', 'sparse'} <= phases)
-
-    def test_fastmap_rounds_counters_and_structured_timer_stages(self):
-        from task_progress import FASTMAP_TIMERS
-        tracker = self.tracker()
-        for name in FASTMAP_TIMERS:
-            self.now += 1
-            tracker.observe('04-fastmap', '[POINTSTUDIO_STAGE] ' + json.dumps(dict(name=name)))
-            if name == 'Global Epipolar Optimization':
-                self.feed(tracker, '04-fastmap', [
-                    'fastmap.epipolar:loop:1 - [Round 2 / 4] Starting IRLS step 2 / 3...',
-                    'fastmap.epipolar:loop:2 - [Iter 500] loss=0.1',
-                ])
-                self.assertEqual(tracker.current, 4)
-                self.assertEqual(tracker.total, 12)
-                self.assertIn('2/4', self.events[-1]['detail'])
-                self.assertIn('500', self.events[-1]['detail'])
-        self.assertEqual([event['phase'] for event in self.events if not event['detail']],
-                         [key for key, _ in FASTMAP_STAGES])
-        self.assertEqual(tracker.key, 'write')
-
     def test_real_counters_and_live_eta_do_not_advance_without_evidence(self):
-        tracker = self.tracker()
+        tracker = self.tracker(Options(backend='glomap'))
         tracker.frames = 200
         tracker.command('01-frames')
         self.now += 10
@@ -131,10 +103,6 @@ class ProgressTests(unittest.TestCase):
         self.feed(tracker, '03-matching', ['Matching image [40/200]'])
         self.assertEqual(tracker.key, 'matching')
         self.assertEqual(self.events[-1]['current'], 40)
-        tracker.begin('read')
-        self.feed(tracker, '04-fastmap', ['[POINTSTUDIO_STAGE] {"name":"Sparse Reconstruction"}',
-            '[POINTSTUDIO_STAGE] {"name":"Sparse batch","current":100,"total":1000}'])
-        self.assertEqual(self.events[-1]['fraction'], .1)
 
     def test_history_countdown_expires_without_showing_negative_or_complete(self):
         tracker = self.tracker(Options(backend='glomap'))
@@ -151,7 +119,8 @@ class ProgressTests(unittest.TestCase):
         options = Options()
         work = dict(frames=100, stages={'extract': True}, existing_scene=False,
                     width=1920, height=1080, codec='h264', pairs=None)
-        sample = dict(schema=2, backend='fastmap', frames=100, seconds=120,
+        options = Options(backend='glomap')
+        sample = dict(schema=2, backend='glomap-cuda', frames=100, seconds=120,
                       hardware_key='local', settings=settings_signature(options), workload=work,
                       gpu_solver_active=True)
         self.assertEqual(prediction_range(work, options, {'fingerprint': 'local'}, [sample])['upper'], 240)
@@ -169,7 +138,7 @@ class ProgressTests(unittest.TestCase):
         old_options = replace(options, fps=0, export_sequence=False, cuda_decode=False)
         work = dict(frames=100, stages={'extract': True, 'features': True, 'matching': True},
                     existing_scene=False, width=1920, height=1080, codec='h264', pairs=None)
-        sample = dict(schema=2, backend='glomap-gpu', frames=100, seconds=400,
+        sample = dict(schema=2, backend='glomap-cuda', frames=100, seconds=400,
                       hardware_key='local', settings=settings_signature(old_options),
                       workload=dict(work, codec='hevc', stages={'extract': False}, existing_scene=True),
                       gpu_solver_active=True, phase_seconds={'final_ba': 100, 'frames': 1})
@@ -183,10 +152,6 @@ class ProgressTests(unittest.TestCase):
                         dict(sample, settings=settings_signature(replace(old_options, image_scale=.5))),
                         dict(sample, phase_seconds={'final_ba': float('nan')})):
             self.assertEqual(phase_prediction_ranges(work, options, hardware, [changed]), {})
-        fast = Options(solver_quality='fast')
-        fast_sample = dict(sample, backend='fastmap', settings=settings_signature(fast))
-        self.assertEqual(phase_prediction_ranges(work, replace(fast, solver_quality='balanced'),
-                                                hardware, [fast_sample]), {})
 
     def test_phase_history_counts_down_without_fixed_solver_counter(self):
         tracker = self.tracker(Options(backend='glomap'), blender=True)
@@ -222,36 +187,6 @@ class ProgressTests(unittest.TestCase):
         event = [event for event in events if event['type'] == 'task_progress'][-1]
         self.assertIsNone(event['estimate'])
         self.assertIsNone(event['phase_estimate'])
-
-    def test_fastmap_reporting_preserves_batches_and_reports_completed_work(self):
-        output, actions = [], []
-        class Timer:
-            def __init__(self, name): self.name = name
-            def __enter__(self): actions.append('entered'); return self
-            def __exit__(self, *args): actions.append('exited')
-        batches = [SimpleNamespace(num_point_pairs=3), SimpleNamespace(num_point_pairs=7)]
-        class Pairs:
-            num_point_pairs = 10
-            def query(self, *args, **kwargs):
-                self.args, self.kwargs = args, kwargs
-                yield from batches
-        def write(value):
-            output.append(json.loads(value.split(' ', 1)[1]))
-            if output[-1]['name'] == 'Sparse Reconstruction': self.assertEqual(actions, [])
-        install_progress_reporting(Timer, Pairs, write=write, clock=lambda: 0)
-        pairs = Pairs()
-        with Timer('Sparse Reconstruction'):
-            with Timer('nested'):
-                actual = list(pairs.query('mask', batch_size=42))
-        self.assertIs(actual[0], batches[0])
-        self.assertIs(actual[1], batches[1])
-        self.assertEqual(pairs.args, ('mask',))
-        self.assertEqual(pairs.kwargs, {'batch_size': 42})
-        counts = [item['current'] for item in output if item['name'] == 'Sparse batch']
-        self.assertEqual(counts, [3, 10])
-        before = len(output)
-        list(pairs.query())
-        self.assertEqual(len(output), before)
 
     def test_child_output_reaches_queue_before_process_exit(self):
         events, live = [], []

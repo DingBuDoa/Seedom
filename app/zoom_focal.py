@@ -240,7 +240,7 @@ def prepare_auto_focal_database(database, output, report_path=None, target_frame
                         'before_image': segment[0][2],
                     })
                 # Reuse the original ID for the first segment.  COLMAP and
-                # FastMap expect the image-referenced camera IDs to start at
+                # The legacy focal database expects image-referenced camera IDs to start at
                 # 1; cloning every segment would leave camera 1 unused.
                 if segment_index == 0:
                     segmented_camera_id = camera_id

@@ -6,15 +6,6 @@ import time
 from solver_quality import SOLVER_PROFILES
 
 
-FASTMAP_STAGES = [
-    ('read', '读取匹配数据库'), ('distortion', '估计镜头畸变'),
-    ('matrices', '优化基础矩阵与单应矩阵'), ('focal', '估计焦距'),
-    ('calibrate', '标定匹配点'), ('pose', '分解相对相机姿态'),
-    ('rotation', '全局旋转对齐'), ('tracks', '建立特征轨迹与点对'),
-    ('relative_t', '估计相对平移'), ('translation', '全局位置对齐'),
-    ('epipolar', '全局极线优化'), ('color', '等待点云取色'),
-    ('sparse', '三角化与筛选点云'), ('write', '写入重建模型'),
-]
 GLOMAP_STAGES = [
     ('read', '读取匹配数据库'), ('preprocess', '预处理图像与匹配'),
     ('calibration', '视图图标定'), ('pose', '估计相对相机姿态'),
@@ -33,14 +24,6 @@ COLMAP_STAGES = [
     ('triangulate', '三角化点云'), ('refine', '优化三角化结果'),
     ('final_ba', '最终全局 Bundle Adjustment'), ('write', '写入重建模型'),
 ]
-FASTMAP_TIMERS = dict(zip(
-    ('Read COLMAP Database', 'Distortion', 'Re-Estimate Matrices', 'Focal Length',
-     'Calibrate Matches', 'Relative Pose Decomposition', 'Global Rotation Alignment',
-     'Build Tracks', 'Re-Estimate Relative Translation', 'Global Translation Alignment',
-     'Global Epipolar Optimization', 'Wait for Color Reading', 'Sparse Reconstruction', 'Write Results'),
-    (key for key, _ in FASTMAP_STAGES)))
-
-
 VGGT_STAGES = [('omega_load', '加载 VGGT-Omega 模型'),
                ('omega_infer', '预测相机与深度'), ('omega_write', '保存相机与点云')]
 
@@ -156,7 +139,7 @@ class TaskProgress:
 
     def command(self, label):
         key = {'01-frames': 'frames', '01-frames-cpu': 'frames', '02-features': 'features',
-               '03-matching': 'matching', '04-fastmap': 'read', '04-glomap': 'read', '04-colmap': 'read',
+               '03-matching': 'matching', '04-glomap': 'read', '04-colmap': 'read',
                '04-vggt-omega': 'omega_load',
                '05-export-model': 'export_txt', '05-export-ply': 'export_ply',
                '05-model-analysis': 'analyze', '06-video-sequence': 'sequence'}.get(label)
@@ -188,64 +171,10 @@ class TaskProgress:
                     self.begin(event['phase'], event.get('text', ''), current, total, 'images')
             except (ValueError, TypeError, KeyError):
                 pass
-        elif label == '04-fastmap':
-            self._fastmap(line)
         elif label == '04-colmap':
             self._colmap(line)
         elif label == '04-glomap':
             self._glomap(line)
-
-    def _fastmap(self, line):
-        if line.startswith('[POINTSTUDIO_OPTIMIZATION] '):
-            try:
-                data = json.loads(line.split(' ', 1)[1])
-                reasons = {'plateau': '改善已小，结束本步优化', 'iteration_limit': '触及迭代上限，使用最佳参数',
-                           'time_limit': '触及单步时间预算，使用最佳参数',
-                           'stage_time_limit': '触及阶段时间预算，继续后续处理',
-                           'nonfinite_loss': '数值异常，恢复最佳有效参数'}
-                if self.key and data.get('reason') in reasons:
-                    self.begin(self.key, reasons[data['reason']], force=True)
-            except (ValueError, TypeError, KeyError):
-                pass
-            return
-        if line.startswith('[POINTSTUDIO_STAGE] '):
-            try:
-                data = json.loads(line.split(' ', 1)[1])
-                key = FASTMAP_TIMERS.get(data.get('name'))
-                if key:
-                    self.begin(key)
-                elif data.get('name') == 'Sparse batch':
-                    self.begin('sparse', f"{data['current']} / {data['total']} 个点对",
-                               int(data['current']), int(data['total']), 'point_pairs')
-            except (ValueError, TypeError, KeyError):
-                pass
-            return
-        # These module tags also support logs from older bundled workers.
-        modules = {'database': 'read', 'distortion': 'distortion', 'fundamental': 'matrices',
-                   'homography': 'matrices', 'focal': 'focal', 'decompose': 'pose',
-                   'rotation': 'rotation', 'track': 'tracks', 'point_pair': 'tracks',
-                   'rel_t': 'relative_t', 'translation': 'translation',
-                   'epipolar': 'epipolar', 'sparse': 'sparse'}
-        tag = re.search(r'fastmap\.(\w+):', line)
-        key = modules.get(tag[1]) if tag else None
-        if key and key != self.key:
-            self.begin(key)
-        match = re.search(r'\[Round\s+(\d+)\s*/\s*(\d+)\].*IRLS step\s+(\d+)\s*/\s*(\d+)', line)
-        if match:
-            round_, rounds, step, steps = map(int, match.groups())
-            self.begin('epipolar', f'第 {round_}/{rounds} 轮 · IRLS {step}/{steps}',
-                       (round_ - 1) * steps + step - 1, rounds * steps, 'irls', force=True)
-        match = re.search(r'Current level theta_max:\s*([\d.]+)', line)
-        if match:
-            theta = float(match[1])
-            if theta <= 0:
-                return
-            level = max(0, min(6, round(math.log2(90 / theta))))
-            self.begin('relative_t', f'平移投票第 {level + 1}/7 层', level, 7, 'voting', force=True)
-        match = re.search(r'\[Iter\s+(\d+)', line)
-        if match and key == self.key:
-            maximum = SOLVER_PROFILES[self.options.solver_quality]['max_iterations']
-            self.begin(self.key, f'{self.detail.split(" · 迭代")[0]} · 迭代 {match[1]}/{maximum}（上限，可提前结束）'.strip(' ·'))
 
     def _glomap(self, line):
         headers = {'preprocessing': 'preprocess', 'view graph calibration': 'calibration',

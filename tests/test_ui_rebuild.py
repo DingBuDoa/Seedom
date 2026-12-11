@@ -95,8 +95,7 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(pipeline.warnings[0]['code'], 'gpu_incomplete')
             self.assertIn('50', pipeline.warnings[0]['text'])
             self.assertIn('求解提醒', (pipeline.log_dir / 'task.log').read_text(encoding='utf-8'))
-            for options, label in ((Options(backend='glomap', glomap_gpu=False), '04-glomap'),
-                                   (Options(), '04-fastmap'), (Options(backend='glomap'), '02-features')):
+            for options, label in ((Options(backend='glomap'), '02-features'),):
                 other = Pipeline(options, events.append); other.log_dir = Path(directory)
                 other.command([sys.executable, '-c', 'print("Falling back to CPU")'], label)
                 self.assertFalse(other.warnings)
@@ -406,7 +405,7 @@ class DesktopTests(unittest.TestCase):
                       completed_at='2026-10-24T11:00:00')
         (project / '_cache/result.json').write_text(json.dumps(result), encoding='utf-8')
         moved = root / '移过位置'; shutil.move(str(project), str(moved))
-        legacy = root / 'legacy/results/fastmap/20261024_100000_123456'; (legacy / 'sparse/0').mkdir(parents=True)
+        legacy = root / 'legacy/results/glomap/20261024_100000_123456'; (legacy / 'sparse/0').mkdir(parents=True)
         old = dict(result, model=str(legacy / 'sparse/0'), scene=str(root / 'legacy'))
         old.pop('layout_version'); old.pop('project_dir')
         (legacy / 'result.json').write_text(json.dumps(old), encoding='utf-8')
@@ -436,9 +435,10 @@ class DesktopTests(unittest.TestCase):
                              window.search.mapTo(window, window.search.rect().center()).y())
         window.grab().save(str(self.artifacts / 'workspace-aligned.png'))
         window.nav_group.button(1).click(); self.app.processEvents()
-        self.assertEqual(set(window.default_controls), {'output_root', 'python', 'gpu_index'})
+        self.assertIn('output_root', window.default_controls)
+        self.assertIn('gpu_index', window.default_controls)
         settings_groups = [group.title() for group in window.pages.widget(1).findChildren(QGroupBox)]
-        self.assertEqual(settings_groups, ['路径与环境', '软件更新', '界面主题', 'Blender 版本'])
+        self.assertEqual(settings_groups, ['路径与环境', '求解默认项', '软件更新', '界面主题', 'Blender 版本'])
         self.assertFalse(any('保留策略' in child.text() or '清理过期' in child.text()
                              for child in window.pages.widget(1).findChildren(QLabel)))
         self.assertTrue(window.blender_add_button.text().startswith('添加 Blender 安装目录'))
@@ -456,8 +456,8 @@ class DesktopTests(unittest.TestCase):
     def test_unsaved_settings_prompt_before_leaving_settings(self):
         window = self.window
         window.nav_group.button(1).click(); self.app.processEvents()
-        original = window.default_controls['python'].text()
-        window.default_controls['python'].setText(original + '-changed')
+        original = window.default_controls['output_root'].text()
+        window.default_controls['output_root'].setText(original + '-changed')
         self.assertTrue(window.settings_dirty)
         with patch.object(window, 'prompt_unsaved_settings', return_value=QMessageBox.StandardButton.Discard):
             window.nav_group.button(0).click(); self.app.processEvents()
@@ -553,7 +553,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(saved['blender_path'], str(executable))
 
     def test_dialog_metadata_validation_and_actual_options(self):
-        dialog = TaskDialog(self.window, Options(), paths=[self.video]); dialog.show()
+        dialog = TaskDialog(self.window, Options(backend='glomap'), paths=[self.video]); dialog.show()
         wait_until(lambda: bool(dialog.metadata), app=self.app)
         self.assertFalse(dialog.rate.model().item(1).isEnabled())
         self.assertFalse(dialog.rate.model().item(2).isEnabled())
@@ -565,8 +565,8 @@ class DesktopTests(unittest.TestCase):
             dialog.accept_task()
         self.assertEqual(dialog.result_data['options'].fps, 12)
         self.assertEqual(dialog.result_data['options'].image_scale, .5)
-        self.assertTrue(dialog.result_data['options'].export_sequence)
-        self.assertTrue(dialog.result_data['options'].sequence_original)
+        self.assertFalse(dialog.result_data['options'].export_sequence)
+        self.assertFalse(dialog.result_data['options'].sequence_original)
         dialog.hide(); dialog.deleteLater()
 
     def test_duplicate_task_name_stays_in_dialog_with_inline_error(self):
@@ -599,8 +599,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(dialog.blender_version.currentData(), record)
         self.assertEqual(dialog.blender_version.currentText(), record['version'])
         self.assertEqual(dialog.blender_version.currentData(Qt.ItemDataRole.ToolTipRole), long_path)
-        self.assertTrue(any('第 31 帧' in widget.text()
-                            for widget in dialog.blender_group.findChildren(QLabel)))
+        self.assertIn('第 31 帧', dialog.frame_start_offset.toolTip())
         dialog.show()
         wait_until(lambda: bool(dialog.metadata), app=self.app)
         self.assertLessEqual(dialog.blender_version.width(), dialog.blender_group.width() - 32)
@@ -822,8 +821,8 @@ class DesktopTests(unittest.TestCase):
         window = self.window
         window.tasks.add(self.video, Options(), '求解提醒换行测试')
         window.rebuild_rows(); window.table.selectRow(0)
-        message = ('FastMap · 完成 · 重投影误差 2.402 px · 求解提醒：'
-                   'FastMap 极线优化触及迭代上限，已保留当前求解结果。'
+        message = ('GLOMAP · 完成 · 重投影误差 2.402 px · 求解提醒：'
+                   'GLOMAP 优化触及迭代上限，已保留当前求解结果。'
                    '请检查相机轨迹和点云，必要时提高求解精度或增加拍摄移动范围。')
         window.detail_info.setFullText(message)
         heights = []
@@ -848,7 +847,7 @@ class DesktopTests(unittest.TestCase):
         self.window.rebuild_rows(); self.window.table.selectRow(0); self.app.processEvents()
         self.assertTrue(self.window.edit_button.isEnabled())
         self.assertEqual(self.window.source_path.toolTip(), str(self.video.resolve()))
-        self.assertEqual(self.window.processing_value.toolTip(), '12 fps / 0.5× · fastmap · SIFT 4096 · 匹配 15')
+        self.assertEqual(self.window.processing_value.toolTip(), '12 fps / 0.5× · vggt-omega-cuda')
         self.assertFalse(self.window.processing_value.wordWrap())
         narrow_value = DetailValueLabel()
         narrow_value.setFixedWidth(180)

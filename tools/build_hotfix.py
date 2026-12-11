@@ -28,9 +28,6 @@ def payload_sources(root, version):
         for source in sorted((root / directory).rglob('*')):
             if source.is_file() and '__pycache__' not in source.parts and source.suffix in suffixes:
                 yield source
-    for source in sorted((root / 'runtime/fastmap/fastmap').glob('*')):
-        if source.is_file() and (source.suffix == '.py' or source.name == 'optimization_profiles.json'):
-            yield source
     for name in ('README.md', 'UPDATE-STANDARD.md', 'UPDATE-TEMPLATE.json',
                  f'CHANGELOG-{version}.md', 'config/runtime-manifest.json'):
         yield root / name

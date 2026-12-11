@@ -5,7 +5,6 @@ import os
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / 'app'
 RUNTIME = ROOT / 'runtime'
-FASTMAP = RUNTIME / 'fastmap'
 GLOMAP = RUNTIME / 'glomap-cpu'
 GLOMAP_GPU = RUNTIME / 'glomap-gpu'
 CONFIG = ROOT / 'config'
