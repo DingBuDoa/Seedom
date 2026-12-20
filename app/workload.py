@@ -12,11 +12,49 @@ from paths import BINARY_DIRS
 from project_layout import cache_directory
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp', '.exr'}
+VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.avi', '.m4v', '.webm', '.mts', '.m2ts', '.wmv', '.mpg', '.mpeg'}
 
 
 def image_sort_key(path):
     return [int(part) if part.isdigit() else part.casefold()
             for part in re.split(r'(\d+)', path.name)]
+
+
+def resolve_input_paths(paths, image_sequence=False):
+    """Infer one queue batch's source kind from files and folder contents."""
+    values, kinds = [], set()
+    for value in paths:
+        path = Path(str(value).strip().strip('"')).resolve()
+        if path.is_dir():
+            files = [p for p in path.iterdir() if p.is_file()]
+            images = [p for p in files if p.suffix.lower() in IMAGE_EXTENSIONS]
+            videos = [p for p in files if p.suffix.lower() in VIDEO_EXTENSIONS]
+            if images and image_sequence:
+                kinds.add('image_sequence')
+                values.append(str(path))
+            elif images and videos:
+                raise ValueError('文件夹同时包含图片和视频，请分别选择素材，或使用只含序列图片的文件夹。')
+            elif images:
+                kinds.add('image')
+                values.extend(str(p) for p in sorted(images, key=image_sort_key))
+            elif videos:
+                kinds.add('video')
+                values.extend(str(p) for p in sorted(videos, key=image_sort_key))
+            else:
+                raise ValueError(f'文件夹内没有支持的图片或视频：{path.name}')
+        elif not path.is_file():
+            raise ValueError(f'素材不存在或无法读取：{path}')
+        elif path.suffix.lower() in IMAGE_EXTENSIONS:
+            kinds.add('image_sequence' if image_sequence else 'image')
+            values.append(str(path.parent) if image_sequence else str(path))
+        elif path.suffix.lower() in VIDEO_EXTENSIONS:
+            kinds.add('video')
+            values.append(str(path))
+        else:
+            raise ValueError(f'不支持的素材格式：{path.name}')
+    if len(kinds) > 1:
+        raise ValueError('请分别添加图片、视频和图像序列，不要混合选择。')
+    return list(dict.fromkeys(values)), next(iter(kinds), 'video')
 
 
 def source_signature(video, options):
@@ -39,8 +77,12 @@ def source_signature(video, options):
     if options.backend == 'vggt-omega':
         signature['lens_solver'] = 'vggt-omega-v1'
         signature['vggt_quality'] = options.solver_quality
+        if options.input_type == 'image':
+            signature['vggt_resolution'] = 'source-v1'
     if files is not None:
         signature.update(input_type='image_sequence', image_count=len(files))
+    elif options.input_type == 'image':
+        signature.update(input_type='image', image_count=1)
     # Preserve legacy cache identities when processing at the original size.
     if options.image_scale != 1:
         signature['image_scale'] = options.image_scale
@@ -55,15 +97,31 @@ def video_scene(video, options):
     return Path(options.output_root).resolve() / f'{Path(video).stem}_{key}'
 
 
-def image_sequence_info(sequence):
+def image_info(path):
+    """Decode a still image without probing it as a video stream."""
+    from PIL import Image
+    path = Path(path)
+    if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+        raise ValueError(f'图片路径无效或格式不受支持：{path}')
+    try:
+        with Image.open(path) as image:
+            image.load()
+            width, height = image.size
+    except (OSError, ValueError) as error:
+        raise ValueError(f'无法读取图片：{path.name}（{error}）') from error
+    return dict(frames=1, width=width, height=height, codec='image', fps=0, duration=0,
+                path=str(path.resolve()))
+
+
+def image_sequence_info(sequence, minimum_frames=3):
     sequence = Path(sequence)
     if not sequence.is_dir():
         raise ValueError('图像序列目录不存在')
     files = sorted((path for path in sequence.iterdir()
                     if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS),
                    key=image_sort_key)
-    if len(files) < 3:
-        raise ValueError(f'图像序列至少需要 3 张图片，当前只有 {len(files)} 张')
+    if len(files) < minimum_frames:
+        raise ValueError(f'图像序列至少需要 {minimum_frames} 张图片，当前只有 {len(files)} 张')
     return {'frames': len(files), 'width': None, 'height': None, 'codec': 'image-sequence',
             'fps': 0, 'duration': 0, 'path': str(sequence.resolve())}
 
@@ -139,7 +197,9 @@ def describe_workload(source, options, existing_scene=False, resume_scene=None):
             info['frames'] = sum(p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
                                  for p in (scene / 'images').iterdir())
     elif options.input_type == 'image_sequence':
-        info = image_sequence_info(source)
+        info = image_sequence_info(source, 1 if options.backend == 'vggt-omega' else 3)
+    elif options.input_type == 'image':
+        info = image_info(source)
     else:
         info = video_info(source, options.fps)
     if options.backend == 'vggt-omega':

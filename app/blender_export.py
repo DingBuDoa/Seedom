@@ -1,5 +1,6 @@
 """Shared Blender invocation, with the existing importer arguments and file safeguards."""
 import json
+import math
 from pathlib import Path
 from paths import APP, ROOT
 from project_library import model_ready
@@ -7,6 +8,29 @@ from project_layout import result_directory
 
 
 DEFAULT_POINT_RADIUS = .005
+
+
+def project_frame_rate(result):
+    """One camera key per processed frame: playback must use the solve rate."""
+    source_settings = result.get('source_settings') or {}
+    workload = result.get('workload') or {}
+    for value in (result.get('project_fps'), result.get('sampling_fps'),
+                  source_settings.get('fps'), workload.get('fps')):
+        try:
+            rate = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(rate) and 0 < rate <= 240:
+            return rate
+    if result.get('input_type', source_settings.get('input_type')) in ('image_sequence', 'image'):
+        return 30.0
+    source = source_settings.get('source') or result.get('source')
+    if source and Path(source).is_file():
+        from workload import video_info
+        rate = float(video_info(source, 0).get('fps') or 0)
+        if math.isfinite(rate) and 0 < rate <= 240:
+            return rate
+    raise ValueError('无法读取项目帧率，请恢复原视频，或取消“和项目保持一致”并指定 Blender FPS。')
 
 
 def default_point_radius(settings):
@@ -36,6 +60,9 @@ def export_blender(pipeline, result, output, settings):
         raise ValueError('为保留已有文件，请使用新的 Blender 文件名。')
     if not (ROOT / 'photogrammetry_importer/__init__.py').is_file():
         raise FileNotFoundError('缺少内置 photogrammetry_importer 插件。')
+    fps = project_frame_rate(result) if settings.get('fps_mode') == 'project' else float(settings['fps'])
+    if not math.isfinite(fps) or not 0 < fps <= 240:
+        raise ValueError('Blender FPS 必须大于 0 且不超过 240。')
     pipeline.log_dir = Path(result['log_dir']) if result.get('log_dir') else result_directory(result) / 'blender-logs'
     pipeline.log_dir.mkdir(exist_ok=True)
     from blender_sequence import prepare_sequence, sequence_settings
@@ -45,7 +72,7 @@ def export_blender(pipeline, result, output, settings):
         plates = prepare_sequence(pipeline, result, settings)
     args = [settings['path'], '--background', '--disable-autoexec', '--python-exit-code', '1',
         '--python', APP / 'blender_import.py', '--', '--model', model, '--output', output,
-        '--fps', str(settings['fps']), '--as-mesh', str(int(settings['as_mesh'])),
+        '--fps', str(fps), '--as-mesh', str(int(settings['as_mesh'])),
         '--draw-points', str(int(settings.get('draw_points', True))),
         '--suppress-distortion-warnings', str(int(settings['suppress_warnings'])),
         '--background-images', str(int(settings['background_images'])),

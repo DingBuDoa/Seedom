@@ -3,7 +3,6 @@ import json
 import math
 import re
 import time
-from solver_quality import SOLVER_PROFILES
 
 
 GLOMAP_STAGES = [
@@ -30,7 +29,8 @@ VGGT_STAGES = [('omega_load', '加载 VGGT-Omega 模型'),
 
 def stage_plan(options, blender=False):
     if options.backend == 'vggt-omega':
-        stages = [('frames', '读取图像序列' if options.input_type == 'image_sequence' else '抽取视频帧')]
+        input_stage = {'image': '读取单张图片', 'image_sequence': '读取图像序列'}
+        stages = [('frames', input_stage.get(options.input_type, '抽取视频帧'))]
         stages += VGGT_STAGES + [('analyze', '检查预测结果')]
         stages.append(('publish', '整理项目与保存结果'))
         if blender:

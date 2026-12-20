@@ -1,5 +1,4 @@
 """PySide6 desktop workspace. Existing solvers, reports and importers are reused."""
-from collections import deque
 from dataclasses import asdict, fields
 from pathlib import Path
 import argparse
@@ -14,15 +13,14 @@ import time
 import traceback
 import uuid
 
-from PySide6.QtCore import (Qt, QAbstractTableModel, QModelIndex, QSortFilterProxyModel,
-                            QTimer, QSize, QUrl, QRect, QPoint, QEvent)
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontDatabase, QDesktopServices, QAction, QKeySequence, QTextCursor, QPainter, QIcon
+from PySide6.QtCore import Qt, QModelIndex, QSortFilterProxyModel, QTimer, QSize, QUrl, QRect, QPoint, QEvent
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QDesktopServices, QAction, QKeySequence, QIcon
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QTableView, QHeaderView, QAbstractItemView,
     QStackedWidget, QButtonGroup, QSplitter, QFormLayout, QGridLayout, QGroupBox, QScrollArea,
+    QTabWidget, QFrame,
     QComboBox, QCheckBox, QSpinBox, QFileDialog, QMessageBox,
-    QMenu, QDialog, QPlainTextEdit, QProgressBar, QInputDialog, QStyledItemDelegate,
-    QStyleOptionViewItem, QStyle, QSizePolicy, QToolTip, QLayout)
+    QMenu, QDialog, QPlainTextEdit, QInputDialog, QSizePolicy, QLayout, QSystemTrayIcon)
 
 from tracker_core import Options, Pipeline, Cancelled
 from paths import (ROOT, APP, CONFIG, LOGS, OUTPUTS, BINARY_DIRS, DEV_COLMAP,
@@ -35,18 +33,24 @@ from log_management import rotate_log
 from task_queue import TaskQueue, MOVABLE_STATES
 from qt_dialogs import TaskDialog, BlenderDialog, NoWheelComboBox, button, label
 from blender_runtime import discover_blenders, probe_blender
-from qt_style import (STYLE, icon, inset_numeric_fields, style_for_theme,
-                      detect_system_theme, theme_color, apply_palette_and_titlebars)
+from qt_style import (STYLE, icon, inset_numeric_fields, application_style,
+                      detect_system_theme, theme_color, apply_palette_and_titlebars, install_input_wheel_guard,
+                      install_chinese_translation)
+from qt_background import BackdropWidget, apply_backdrop, BACKGROUND_MODES
+from qt_chrome import install_window_chrome, paint_window_surface, RoundedDialog
 from qt_updates import UpdatePanel
 from app_info import (APP_NAME, APP_VERSION, SOLVER_CHOICES, SOLVER_SELECTION_REVISION,
                       preferred_solver)
 from json_store import atomic_write_json
 from task_storage import restore_jobs
 from task_progress import live_remaining
+from qt_task_progress import TaskProgressBar
 from system_actions import execute_power_action, power_action_label
-from solver_quality import SOLVER_PROFILES, quality_note
+from solver_preferences import SOLVER_KEYS, load_solver_defaults, options_for_solver
+from qt_task_views import (DetailMessageLabel, DetailValueLabel, StickyActions,
+                           TaskDelegate, TaskFilter, TaskModel, TaskTableView, ThemeCard,
+                           output_size, row_actions)
 
-SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 SOLVERS = {'glomap-gpu': 'GLOMAP · 完整流程（CUDA）',
            'vggt-omega-cuda': 'VGGT-Omega（CUDA）',
            'vggt-omega-cpu': 'VGGT-Omega（CPU）',
@@ -60,362 +64,17 @@ SOLVERS = {'glomap-gpu': 'GLOMAP · 完整流程（CUDA）',
            'colmap-cpu': 'COLMAP · Global Mapper（CPU）'}
 
 
-class DetailValueLabel(QLabel):
-    def __init__(self, text='—', parent=None):
-        super().__init__(parent)
-        self.full_text = text
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setIndent(0)
-        self.setWordWrap(False)
-        self.setToolTip(text)
-        self._update_elision()
-
-    def setFullText(self, text):
-        new_text = str(text or '—')
-        changed = self.full_text != new_text
-        self.full_text = new_text
-        self.setToolTip('' if self.full_text == '—' else self.full_text)
-        self._update_elision()
-        if changed:
-            self.updateGeometry()
-
-    def sizeHint(self):
-        return QSize(self.fontMetrics().horizontalAdvance(self.full_text),
-                     self.fontMetrics().height() + 4)
-
-    def minimumSizeHint(self):
-        return QSize(0, self.fontMetrics().height() + 4)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._update_elision()
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(self, 'full_text'):
-            self._update_elision()
-
-    def _update_elision(self):
-        self.setMinimumHeight(self.fontMetrics().height() + 4)
-        width = max(0, self.contentsRect().width())
-        self.setText(QFontMetrics(self.font()).elidedText(
-            self.full_text, Qt.TextElideMode.ElideRight, width))
-
-class DetailMessageLabel(QLabel):
-    """Wrap diagnostic text and reserve its full height in the details panel."""
-    def __init__(self, text='', parent=None):
-        super().__init__(parent)
-        self.setWordWrap(True)
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
-        self.setFullText(text)
-
-    def setFullText(self, text):
-        self.setText(str(text))
-        self.setToolTip(str(text))
-        self._update_height()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._update_height()
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
-            self._update_height()
-
-    def _update_height(self):
-        height = self.fontMetrics().boundingRect(
-            QRect(0, 0, max(1, self.contentsRect().width()), 16777215),
-            Qt.TextFlag.TextWordWrap, self.text()).height() + 4
-        if self.minimumHeight() != height:
-            self.setMinimumHeight(height)
-
-
-def output_size(size):
-    if size is None: return '—'
-    for suffix, divisor in (('GiB', 2**30), ('MiB', 2**20), ('KiB', 2**10)):
-        if size >= divisor: return f'{size / divisor:.1f} {suffix}'
-    return f'{size} B'
-
-
-def row_actions(row):
-    pending = row['state'] in ('等待', '排队', '失败', '已停止') and row.get('queued')
-    return [('edit', '编辑任务参数' if pending else '重命名', bool(pending or row.get('record') and not row['busy'])),
-            ('play', '开始此任务', bool(pending and not row['busy'])),
-            ('folder', '打开结果 / 输出目录', bool(row.get('directory'))),
-            ('log', '查看任务日志', bool(row['result'] or row.get('scene_path'))),
-            ('trash', '移入项目回收目录' if row.get('record') else '从队列移除',
-             bool(row.get('record') and not row['busy'] or row.get('queued') and row['state'] not in ('运行中', '排队')))]
-
-
-class TaskModel(QAbstractTableModel):
-    headings = ['任务 / 素材', '求解方案', '处理设置', '输出大小', '创建时间', '状态 / 阶段', '操作']
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.rows = []
-
-    def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.rows)
-
-    def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.headings)
-
-    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
-        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return self.headings[section]
-
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid(): return None
-        row, col = self.rows[index.row()], index.column()
-        if role == Qt.ItemDataRole.UserRole: return row
-        if role == Qt.ItemDataRole.ToolTipRole:
-            if col == 0 and row.get('queue_position'):
-                return f"执行顺序：第 {row['queue_position']} 项\n{row['name']}\n{row['path']}"
-            if col == 4: return '创建：' + (row['date'] or '旧记录未提供') + '\n完成：' + (row['result'].get('completed_at') or '尚未完成')
-            if col == 3:
-                size = row.get('bytes')
-                return (f'输出大小：{output_size(size)}（{size:,} 字节）\n' if size is not None else '') + row['result'].get('model', '尚未生成点云')
-            if col == 6: return '编辑 · 开始 · 输出目录 · 日志 · 移除（按任务状态启用）'
-            return f"{row['name']}\n{row['path']}\n{row.get('error', '')}".strip()
-        if role == SORT_ROLE:
-            if col == 3: return row.get('bytes') if row.get('bytes') is not None else -1
-            return row['date'] if col == 4 else row['state'] if col == 5 else row['cells'][col].casefold()
-        if role == Qt.ItemDataRole.DisplayRole: return row['cells'][col]
-        if role == Qt.ItemDataRole.ForegroundRole:
-            return QColor(theme_color('#1c1f26' if col == 0 else '#697382'))
-
-    def replace(self, rows):
-        self.beginResetModel(); self.rows = rows; self.endResetModel()
-
-
-class TaskFilter(QSortFilterProxyModel):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.query, self.state = '', '全部'
-        self.setSortRole(SORT_ROLE)
-
-    def filterAcceptsRow(self, index, parent):
-        row = self.sourceModel().rows[index]
-        if self.query and self.query not in (row['name'] + ' ' + row['path'] + ' ' + row['cells'][1]).casefold():
-            return False
-        state = row['state']
-        return (self.state == '全部' or self.state == '待处理' and state in ('等待', '排队')
-                or self.state == '进行中' and state == '运行中'
-                or self.state == '已完成' and state == '完成'
-                or self.state == '异常' and state in ('失败', '已停止', '文件不完整'))
-
-
-class TaskTableView(QTableView):
-    """Reserve a fixed action rail while retaining Qt's native scrollbars."""
-    def __init__(self):
-        super().__init__()
-
-    def update_sticky_actions(self):
-        rail = getattr(self, 'sticky_actions', None)
-        if rail:
-            viewport = self.viewport().geometry()
-            table_origin = self.mapTo(rail.parentWidget(), QPoint(0, 0))
-            rail.setGeometry(QRect(table_origin + QPoint(viewport.right() + 1, 0),
-                                   QSize(StickyActions.WIDTH, self.height())))
-            rail.raise_()
-            rail.update()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.update_sticky_actions()
-
-    def updateGeometries(self):
-        super().updateGeometries()
-        self.setViewportMargins(0, self.horizontalHeader().height(), StickyActions.WIDTH, 0)
-        self.update_sticky_actions()
-
-
-class StickyActions(QWidget):
-    """Render row actions in a fixed rail beside the horizontally scrolling table."""
-    WIDTH = 142
-
-    def __init__(self, table, callback, parent):
-        super().__init__(parent)
-        self.table, self.callback = table, callback
-        self.setFixedWidth(self.WIDTH)
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
-        self.setAutoFillBackground(True)
-
-    def map_from_table(self, widget, point):
-        parent_point = widget.mapTo(self.parentWidget(), point)
-        return self.mapFromParent(parent_point)
-
-    def header_bottom(self):
-        header = self.table.horizontalHeader()
-        return self.map_from_table(header, QPoint(0, header.height())).y()
-
-    def row_rect(self, row_number):
-        index = self.table.model().index(row_number, 0)
-        rect = self.table.visualRect(index)
-        top = self.map_from_table(self.table.viewport(), rect.topLeft()).y()
-        return QRect(0, top, self.width(), rect.height())
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(theme_color('#ffffff')))
-        header_bottom = self.header_bottom()
-        painter.fillRect(0, 0, self.width(), header_bottom, QColor(theme_color('#fafbfc')))
-        action_left = 0
-        painter.setPen(QColor(theme_color('#e3e5e9')))
-        painter.drawLine(0, header_bottom - 1, self.width(), header_bottom - 1)
-        painter.setPen(QColor(theme_color('#89929f')))
-        painter.drawText(QRect(action_left + 12, 0, self.WIDTH - 20, header_bottom),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, '操作')
-        model = self.table.model()
-        row_count = model.rowCount()
-        if row_count == 0:
-            return
-        delegate = self.table.itemDelegate()
-        first = self.table.rowAt(0)
-        last = self.table.rowAt(max(0, self.table.viewport().height() - 1))
-        if first < 0:
-            first = 0
-        if last < first:
-            last = row_count - 1
-        last = min(last, row_count - 1)
-        for row_number in range(first, last + 1):
-            row_rect = self.row_rect(row_number)
-            y, height = row_rect.top(), row_rect.height()
-            if y + height <= 0 or y >= self.height(): continue
-            index = model.index(row_number, 6)
-            row = index.data(Qt.ItemDataRole.UserRole)
-            if row is None: continue
-            if self.table.selectionModel().isRowSelected(row_number, QModelIndex()):
-                painter.fillRect(0, y, self.width(), height, QColor(theme_color('#eaf0ff')))
-            painter.setPen(QColor(theme_color('#eef0f4')))
-            painter.drawLine(0, y + height - 1, self.width(), y + height - 1)
-            for (name, _, enabled), x in zip(row_actions(row),
-                                              range(action_left + 6, action_left + 6 + 5 * 26, 26)):
-                delegate.icons[name, enabled].paint(painter, QRect(x + 5, y + (height - 26) // 2 + 5, 16, 16))
-
-    def mouseReleaseEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
-            return super().mouseReleaseEvent(event)
-        point = event.position().toPoint()
-        viewport_y = self.y() + point.y() - self.table.viewport().geometry().top()
-        row_number = self.table.rowAt(viewport_y)
-        if row_number < 0: return
-        index = self.table.model().index(row_number, 6)
-        row = index.data(Qt.ItemDataRole.UserRole)
-        if row is None: return
-        action_index = (event.position().toPoint().x() - 6) // 26
-        if 0 <= action_index < 5:
-            name, _, enabled = row_actions(row)[action_index]
-            if enabled: QTimer.singleShot(0, lambda: self.callback(row, name))
-        self.update()
-
-    def mousePressEvent(self, event):
-        if event.position().toPoint().y() < self.header_bottom():
-            event.accept(); return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        point = event.position().toPoint()
-        viewport_y = self.y() + point.y() - self.table.viewport().geometry().top()
-        row_number = self.table.rowAt(viewport_y)
-        offset = event.position().toPoint().x() - 6
-        action_index = offset // 26
-        if row_number >= 0 and 0 <= action_index < 5:
-            index = self.table.model().index(row_number, 6)
-            row = index.data(Qt.ItemDataRole.UserRole)
-            name, title, enabled = row_actions(row)[action_index]
-            self.setToolTip(title + ('' if enabled else '（当前不可用）'))
-        else:
-            self.setToolTip('')
-        super().mouseMoveEvent(event)
-
-
-class TaskDelegate(QStyledItemDelegate):
-    def __init__(self, parent, callback):
-        super().__init__(parent)
-        self.callback = callback
-        self.refresh_theme()
-
-    def refresh_theme(self):
-        self.icons = {(name, enabled): icon(name, theme_color('#697382' if enabled else '#c7ccd5'))
-                      for name in ('edit', 'play', 'folder', 'log', 'trash') for enabled in (True, False)}
-
-    def action_rects(self, option):
-        return [QRect(option.rect.left() + 6 + index * 26, option.rect.center().y() - 13, 26, 26) for index in range(5)]
-
-    def paint(self, painter, option, index):
-        row = index.data(Qt.ItemDataRole.UserRole)
-        if index.column() not in (0, 5, 6):
-            return super().paint(painter, option, index)
-        opt = QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
-        opt.text = ''
-        style = opt.widget.style() if opt.widget else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
-        painter.save()
-        rect = option.rect.adjusted(12, 0, -12, 0)
-        if index.column() == 6:
-            for (name, _, enabled), target in zip(row_actions(row), self.action_rects(option)):
-                self.icons[name, enabled].paint(painter, target.adjusted(5, 5, -5, -5))
-        elif index.column() == 0:
-            font = QFont(option.font); font.setWeight(QFont.Weight.Medium)
-            painter.setFont(font); painter.setPen(QColor(theme_color('#1c1f26')))
-            painter.drawText(rect.adjusted(0, 7, 0, -25), Qt.AlignmentFlag.AlignVCenter,
-                             painter.fontMetrics().elidedText(row['name'], Qt.TextElideMode.ElideRight, rect.width()))
-            font.setPixelSize(11); font.setWeight(QFont.Weight.Normal)
-            painter.setFont(font); painter.setPen(QColor(theme_color('#98a0ac')))
-            painter.drawText(rect.adjusted(0, 27, 0, -5), Qt.AlignmentFlag.AlignVCenter,
-                             painter.fontMetrics().elidedText(row['path'], Qt.TextElideMode.ElideMiddle, rect.width()))
-        else:
-            state = row['state']
-            color, fill = {'完成': ('#16865f', '#eaf7f1'), '运行中': ('#2f6bff', '#eaf0ff'),
-                '失败': ('#d8443c', '#fdecea'), '已停止': ('#a77516', '#fff6e3'),
-                '文件不完整': ('#d8443c', '#fdecea')}.get(state, ('#737c89', '#f0f2f5'))
-            color, fill = theme_color(color), theme_color(fill)
-            text = row.get('stage', '') if state == '运行中' else ('Blender 已生成' if state == '完成' and row.get('exports') else state)
-            if state in MOVABLE_STATES and row.get('queue_position'):
-                text += f" · {row['queue_position']}"
-            if state == '完成' and row.get('export_error'): text = '完成 · 导出异常'
-            text = text or state
-            font = QFont(option.font); font.setPixelSize(12); painter.setFont(font)
-            width = min(rect.width(), painter.fontMetrics().horizontalAdvance(text) + 16)
-            badge = rect.adjusted(0, 15, 0, -15); badge.setWidth(width)
-            painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(fill)); painter.drawRoundedRect(badge, 4, 4)
-            painter.setPen(QColor(color)); painter.drawText(badge.adjusted(8, 0, -8, 0), Qt.AlignmentFlag.AlignVCenter,
-                painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width - 16))
-        painter.restore()
-
-    def editorEvent(self, event, model, option, index):
-        if index.column() == 6 and event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
-            row = index.data(Qt.ItemDataRole.UserRole)
-            for (name, _, enabled), target in zip(row_actions(row), self.action_rects(option)):
-                if target.contains(event.position().toPoint()) and enabled:
-                    QTimer.singleShot(0, lambda r=row, key=name: self.callback(r, key))
-                    return True
-        return super().editorEvent(event, model, option, index)
-
-    def helpEvent(self, event, view, option, index):
-        if index.column() == 6:
-            row = index.data(Qt.ItemDataRole.UserRole)
-            for (_, title, enabled), target in zip(row_actions(row), self.action_rects(option)):
-                if target.contains(event.pos()):
-                    QToolTip.showText(event.globalPos(), title + ('' if enabled else '（当前不可用）'), view)
-                    return True
-        return super().helpEvent(event, view, option, index)
-
-
 class MainWindow(QMainWindow):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        paint_window_surface(self)
+
     def __init__(self, config_dir=None, background=True):
         super().__init__()
-        self.setWindowTitle(f'{APP_NAME} {APP_VERSION} · 相机求解与点云')
+        self.setObjectName('mainWindow')
+        self.setWindowTitle(f'{APP_NAME} {APP_VERSION}')
         self.setWindowIcon(QIcon(str(ROOT / 'LOGO.ico')))
+        install_window_chrome(self, minimize=True)
         self.resize(1360, 870); self.setMinimumSize(1020, 680)
         self.config_dir = Path(config_dir) if config_dir else CONFIG
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -431,10 +90,13 @@ class MainWindow(QMainWindow):
         self.blender_discovery_running = False
         self.active_task_dialog = None
         self.environment_generation = 0
+        self.vggt_detection_generation = 0
         self.hardware_profile = {}
         known = {f.name for f in fields(Options)}
+        self.solver_defaults = load_solver_defaults(self.config)
         values = {key: value for key, value in self.config.items() if key in known}
         values['backend'] = preferred_solver(self.config)
+        values.update(self.solver_defaults[values['backend']])
         if 'smart_lens' not in values:
             # ``auto_focal`` maps to continuous zoom.  A cut-only preference
             # must keep using the fast GLOMAP path.
@@ -466,11 +128,23 @@ class MainWindow(QMainWindow):
         self.active_progress_iid = None
         self.progress_log_at = 0
         self.estimate_generation = 0
-        self.log_lines = deque(); self.log_chars = 0
-        self.log_dialog = self.log_widget = None
         self.recent_log_signature = None
         self.last_scene = None
         self.background = background
+        self.backdrop = None
+        self.ui_background_enabled = self.config.get('ui_background_enabled') is True
+        self.ui_background_path = str(self.config.get('ui_background_path', '') or '')
+        self.ui_background_mode = self.config.get('ui_background_mode', 'fill')
+        if self.ui_background_mode not in {value for _, value in BACKGROUND_MODES}:
+            self.ui_background_mode = 'fill'
+        try:
+            self.ui_background_blur = max(0, min(40, int(self.config.get('ui_background_blur', 12))))
+        except (TypeError, ValueError):
+            self.ui_background_blur = 12
+        try:
+            self.ui_background_visibility = max(0, min(100, int(self.config.get('ui_background_visibility', 18))))
+        except (TypeError, ValueError):
+            self.ui_background_visibility = 18
         self._theme_mode = self.config.get('theme_mode', 'auto')
         if self._theme_mode not in ('auto', 'light', 'dark'):
             self._theme_mode = 'auto'
@@ -480,6 +154,9 @@ class MainWindow(QMainWindow):
             color_scheme_changed.connect(self.system_theme_changed)
         self.restore_tasks()
         self.build()
+        self.queue_notification_icon = QSystemTrayIcon(self.windowIcon(), self)
+        self.queue_notification_icon.setToolTip(APP_NAME)
+        self.sync_queue_notification_icon()
         self.rebuild_rows()
         self.poller = QTimer(self); self.poller.setInterval(100); self.poller.timeout.connect(self.poll); self.poller.start()
         self.estimate_timer = QTimer(self); self.estimate_timer.setSingleShot(True); self.estimate_timer.setInterval(300)
@@ -488,6 +165,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(100, self.refresh_projects)
             QTimer.singleShot(300, self.check_environment)
             QTimer.singleShot(120, self.cache_blender_versions)
+            QTimer.singleShot(150, self.check_vggt_assets)
             if self.update_panel.automatic.isChecked():
                 QTimer.singleShot(3000, self.update_panel.check_updates)
 
@@ -496,8 +174,14 @@ class MainWindow(QMainWindow):
         return self.tasks.running or self.exporting
 
     def build(self):
-        central = QWidget(); shell = QHBoxLayout(central); shell.setContentsMargins(0, 0, 0, 0); shell.setSpacing(0)
+        central = QWidget(); central.setObjectName('centralSurface')
+        frame_layout = QVBoxLayout(central); frame_layout.setContentsMargins(0, 0, 0, 0); frame_layout.setSpacing(0)
+        frame_layout.addWidget(self.window_bar)
+        body = QWidget(); body.setObjectName('windowBody'); frame_layout.addWidget(body, 1)
+        shell = QHBoxLayout(body); shell.setContentsMargins(0, 0, 0, 0); shell.setSpacing(0)
         self.setCentralWidget(central)
+        self.backdrop = BackdropWidget(central)
+        self.backdrop.setGeometry(central.rect())
         side = QWidget(); side.setObjectName('sidebar'); side.setFixedWidth(196)
         sl = QVBoxLayout(side); sl.setContentsMargins(12, 22, 12, 16); sl.setSpacing(4)
         brand = QHBoxLayout(); brand.setContentsMargins(6, 0, 0, 0); brand.setSpacing(10)
@@ -537,7 +221,12 @@ class MainWindow(QMainWindow):
         self.hardware_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.elapsed_label = label('00:00')
         self.statusBar().addWidget(self.hardware_label, 1); self.statusBar().addPermanentWidget(self.elapsed_label)
-        self.statusBar().setSizeGripEnabled(True)
+        self.statusBar().setSizeGripEnabled(False)
+        self.apply_theme()
+        # The settings controls are created by build_settings above.  Reload
+        # the persisted wallpaper now so a restart restores the visible layer,
+        # rather than only restoring the numeric settings.
+        self.update_ui_background()
         add_action = QAction(self); add_action.setShortcut(QKeySequence('Ctrl+N')); add_action.triggered.connect(self.add_task); self.addAction(add_action)
 
     def build_workspace(self):
@@ -575,13 +264,6 @@ class MainWindow(QMainWindow):
         self.filters.button(0).setChecked(True); self.filters.idClicked.connect(self.apply_filter)
         filters.addWidget(segments); filters.addStretch()
         right_tools = QHBoxLayout(); right_tools.setContentsMargins(0, 0, 0, 0); right_tools.setSpacing(10)
-        self.sort_box = QComboBox(); self.sort_box.setObjectName('sortBox'); self.sort_box.setFixedSize(148, 34); self.sort_box.setToolTip('任务排序')
-        self.sort_box.setPlaceholderText('按表头排序')
-        for title, column, order in [('执行顺序', -1, Qt.SortOrder.AscendingOrder), ('最新创建', 4, Qt.SortOrder.DescendingOrder), ('最早创建', 4, Qt.SortOrder.AscendingOrder),
-                ('名称 A → Z', 0, Qt.SortOrder.AscendingOrder), ('输出大小', 3, Qt.SortOrder.DescendingOrder)]:
-            self.sort_box.addItem(title, (column, order))
-        self.sort_box.setCurrentIndex(0)
-        self.sort_box.currentIndexChanged.connect(self.apply_sort); right_tools.addWidget(self.sort_box); right_tools.addSpacing(6)
         self.priority_up = button('', lambda: self.move_selected(-1)); self.priority_down = button('', lambda: self.move_selected(1))
         for control, direction, title in ((self.priority_up, 'up', '上移选中任务，提高执行优先级'),
                                           (self.priority_down, 'down', '下移选中任务，降低执行优先级')):
@@ -589,11 +271,15 @@ class MainWindow(QMainWindow):
             control.setToolTip(title + '；自动切换到执行顺序'); control.setEnabled(False); right_tools.addWidget(control)
         self.refresh_button = button('', self.refresh_projects); self.refresh_button.setObjectName('iconButton'); self.refresh_button.setIcon(icon('refresh')); self.refresh_button.setToolTip('刷新历史结果'); self.refresh_button.setFixedSize(36, 34); right_tools.addWidget(self.refresh_button)
         more = button('', lambda: None); more.setObjectName('iconButton'); more.setIcon(icon('more')); more.setFixedSize(36, 34); more.setToolTip('工作区操作')
-        menu = QMenu(more); menu.addAction('添加已有项目目录…', self.import_projects); menu.addAction('打开默认输出目录', lambda: self.open_path(self.defaults.output_root)); menu.addAction('运行日志…', self.open_logs)
+        menu = QMenu(more); menu.addAction('添加已有项目目录…', self.import_projects); menu.addAction('打开默认输出目录', lambda: self.open_path(self.defaults.output_root))
         more.setMenu(menu); right_tools.addWidget(more); filters.addLayout(right_tools); hl.addLayout(filters); layout.addWidget(header)
         self.banner = label('', 'banner'); self.banner.hide(); layout.addWidget(self.banner)
         split = QSplitter(Qt.Orientation.Vertical); split.setChildrenCollapsible(False)
-        area = QWidget(); al = QVBoxLayout(area); al.setContentsMargins(24, 16, 24, 12); al.setSpacing(8)
+        split.setObjectName('workspaceSplitter')
+        self.workspace_split = split
+        area = QWidget(); area.setObjectName('taskWorkspaceArea')
+        al = QVBoxLayout(area); al.setContentsMargins(24, 16, 24, 12); al.setSpacing(8)
+        area.setMinimumHeight(200)
         self.table_area = QWidget(); self.table_area.setObjectName('taskTableArea')
         table_layout = QHBoxLayout(self.table_area); table_layout.setContentsMargins(0, 0, 0, 0); table_layout.setSpacing(0)
         self.table = TaskTableView(); self.model = TaskModel(self); self.proxy = TaskFilter(self); self.proxy.setSourceModel(self.model)
@@ -607,7 +293,6 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False); self.table.setWordWrap(False); self.table.setSortingEnabled(True)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
         self.table.verticalHeader().hide(); self.table.verticalHeader().setDefaultSectionSize(58)
         self.table.horizontalHeader().setHighlightSections(False)
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -618,7 +303,17 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnHidden(6, True)
-        self.table.horizontalHeader().sortIndicatorChanged.connect(self.sort_indicator_changed)
+        saved_sort_column = self.config.get('task_sort_column', 4)
+        saved_sort_order = self.config.get('task_sort_order', Qt.SortOrder.DescendingOrder.value)
+        try:
+            saved_sort_column = int(saved_sort_column)
+            saved_sort_order = Qt.SortOrder(int(saved_sort_order))
+        except (TypeError, ValueError):
+            saved_sort_column, saved_sort_order = 4, Qt.SortOrder.DescendingOrder
+        if saved_sort_column not in (-1, 0, 1, 2, 3, 4, 5):
+            saved_sort_column = 4
+        self.table.sortByColumn(saved_sort_column, saved_sort_order)
+        self.table.horizontalHeader().sortIndicatorChanged.connect(self.task_sort_changed)
         self.table.viewport().installEventFilter(self)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -636,20 +331,91 @@ class MainWindow(QMainWindow):
         self.table.viewport().installEventFilter(self)
         self.estimate_label = label('预估任务时长：添加视频后自动估算'); al.addWidget(self.estimate_label)
         self.state_label = label('就绪', 'sectionTitle'); al.addWidget(self.state_label)
-        self.progress = QProgressBar(); self.progress.setRange(0, 5); self.progress.setValue(0); self.progress.setTextVisible(False); al.addWidget(self.progress)
-        self.phase_progress = QProgressBar(); self.phase_progress.setTextVisible(False)
-        self.phase_progress.setToolTip('当前阶段的实际计数；无确定总数时显示等待动画。')
-        self.phase_progress.hide(); al.addWidget(self.phase_progress)
+        self.progress = TaskProgressBar(); self.progress.setRange(0, 5); self.progress.setValue(0); al.addWidget(self.progress)
         self.progress_note = label(''); self.progress_note.setWordWrap(True)
         self.progress_note.hide(); al.addWidget(self.progress_note)
         split.addWidget(area)
-        detail = self.build_task_details()
-        split.addWidget(detail); split.setStretchFactor(0, 1); split.setStretchFactor(1, 0); split.setSizes([450, detail.minimumHeight()])
+        self.detail_panel = QWidget(); self.detail_panel.setObjectName('detail')
+        panel = QVBoxLayout(self.detail_panel); panel.setContentsMargins(0, 0, 0, 0); panel.setSpacing(0)
+        toggle_bar = QWidget(); toggle_bar.setObjectName('detailToggleBar'); toggle_bar.setFixedHeight(44)
+        toggle_layout = QHBoxLayout(toggle_bar); toggle_layout.setContentsMargins(18, 2, 20, 2); toggle_layout.setSpacing(12)
+        self.details_toggle = button('展开任务详情', lambda: None)
+        self.details_toggle.setObjectName('detailToggle'); self.details_toggle.setCheckable(True)
+        self.details_toggle.setFixedSize(136, 36)
+        toggle_layout.addWidget(self.details_toggle)
+        self.collapsed_detail_name = DetailValueLabel('未选择任务')
+        self.collapsed_detail_name.setObjectName('muted')
+        self.collapsed_detail_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        toggle_layout.addWidget(self.collapsed_detail_name, 1)
+        self.edit_button = button('编辑参数', self.edit_task); self.edit_button.setIcon(icon('edit')); toggle_layout.addWidget(self.edit_button)
+        self.result_button = button('打开输出目录', self.open_result); self.result_button.setIcon(icon('folder')); toggle_layout.addWidget(self.result_button)
+        self.blend_button = button('生成 Blender 文件…', self.export_selected); toggle_layout.addWidget(self.blend_button)
+        self.remove_button = button('移除任务', self.remove_selected); self.remove_button.setObjectName('danger'); toggle_layout.addWidget(self.remove_button)
+        panel.addWidget(toggle_bar)
+        self.details_scroll = QScrollArea(); self.details_scroll.setObjectName('taskDetailsScroll')
+        self.details_scroll.setWidgetResizable(True); self.details_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.details_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.details_scroll.viewport().setObjectName('detailsScrollViewport')
+        self.details_scroll.setWidget(self.build_task_details()); panel.addWidget(self.details_scroll, 1)
+        split.addWidget(self.detail_panel); split.setStretchFactor(0, 1); split.setStretchFactor(1, 0)
         layout.addWidget(split, 1)
+        self.details_expanded = None
+        self._details_open_height = 300
+        self.details_resize_timer = QTimer(self); self.details_resize_timer.setSingleShot(True)
+        self.details_resize_timer.timeout.connect(self._size_expanded_details)
+        split.splitterMoved.connect(self._details_split_moved)
+        self.details_toggle.toggled.connect(self.set_details_expanded)
+        self.set_details_expanded(self.config.get('task_details_expanded') is True)
+
+    def task_sort_changed(self, column, order):
+        """Persist the active sort column and direction on each header switch."""
+        if not hasattr(self, 'settings_path') or not hasattr(self, 'defaults'):
+            return
+        self.config['task_sort_column'] = int(column)
+        self.config['task_sort_order'] = int(order.value)
+        try:
+            self.save_preferences()
+        except OSError as error:
+            self.state_label.setText(f'列表排序状态保存失败：{error}')
+
+    def set_details_expanded(self, expanded):
+        expanded = bool(expanded)
+        if self.details_expanded == expanded:
+            return
+        sizes = self.workspace_split.sizes()
+        if not expanded and self.details_expanded and len(sizes) > 1:
+            self._details_open_height = max(180, sizes[1])
+        self.details_expanded = expanded
+        self.config['task_details_expanded'] = expanded
+        blocked = self.details_toggle.blockSignals(True)
+        self.details_toggle.setChecked(expanded)
+        self.details_toggle.blockSignals(blocked)
+        self.details_toggle.setText('收起任务详情' if expanded else '展开任务详情')
+        self.details_toggle.setIcon(icon('down' if expanded else 'up'))
+        self.details_toggle.setAccessibleName(self.details_toggle.text())
+        self.details_scroll.setVisible(expanded)
+        self.detail_panel.setMinimumHeight(180 if expanded else 44)
+        self.detail_panel.setMaximumHeight(16777215 if expanded else 44)
+        self.workspace_split.setHandleWidth(5 if expanded else 0)
+        if expanded:
+            self._size_expanded_details()
+            QTimer.singleShot(0, self._size_expanded_details)
+        else:
+            self.workspace_split.setSizes([max(160, self.workspace_split.height() - 44), 44])
+
+    def _size_expanded_details(self):
+        if self.details_expanded:
+            total = self.workspace_split.height()
+            height = min(self._details_open_height, max(180, total - 240))
+            self.workspace_split.setSizes([max(160, total - height), height])
+
+    def _details_split_moved(self, _position, _index):
+        if self.details_expanded:
+            self._details_open_height = max(180, self.workspace_split.sizes()[1])
 
     def build_task_details(self):
         """Build the title/status row, two-column summary, and recent logs."""
-        detail = QWidget(); detail.setObjectName('detail'); dl = QVBoxLayout(detail); dl.setContentsMargins(20, 12, 20, 14); dl.setSpacing(10)
+        detail = QWidget(); detail.setObjectName('detailBody'); dl = QVBoxLayout(detail); dl.setContentsMargins(20, 12, 20, 14); dl.setSpacing(10)
         dl.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         row = QHBoxLayout(); row.setSpacing(8)
         self.detail_title = DetailValueLabel('任务详情'); self.detail_title.setObjectName('sectionTitle')
@@ -657,10 +423,6 @@ class MainWindow(QMainWindow):
         row.addWidget(self.detail_title)
         self.detail_status = label('未选择', 'detailStatus'); row.addWidget(self.detail_status)
         row.addStretch(1)
-        self.edit_button = button('编辑参数', self.edit_task); self.edit_button.setIcon(icon('edit')); row.addWidget(self.edit_button)
-        self.result_button = button('打开输出目录', self.open_result); self.result_button.setIcon(icon('folder')); row.addWidget(self.result_button)
-        self.blend_button = button('生成 Blender 文件…', self.export_selected); row.addWidget(self.blend_button)
-        self.remove_button = button('移除任务', self.remove_selected); self.remove_button.setObjectName('danger'); row.addWidget(self.remove_button)
         self.more_button = button('更多', lambda: None); self.more_button.setMenu(self.selection_menu()); self.more_button.hide()
         dl.addLayout(row)
 
@@ -714,7 +476,17 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if getattr(self, 'backdrop', None) is not None and self.centralWidget() is not None:
+            self.backdrop.setGeometry(self.centralWidget().rect())
         if hasattr(self, 'sticky_actions'): self.table.update_sticky_actions()
+        if getattr(self, 'details_expanded', False): self.details_resize_timer.start(0)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # A child backdrop is considered hidden while its top-level window is
+        # hidden. Reapply the translucent surface rules after the first show.
+        if getattr(self, 'backdrop', None) is not None and not self.backdrop._pixmap.isNull():
+            self.apply_theme()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -722,10 +494,28 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.table.update_sticky_actions)
 
     def build_settings(self):
-        scroll = QScrollArea(); scroll.setWidgetResizable(True); body = QWidget(); body.setObjectName('workspace'); scroll.setWidget(body)
-        self.pages.addWidget(scroll); layout = QVBoxLayout(body); layout.setContentsMargins(28, 24, 28, 24); layout.setSpacing(16)
-        layout.addWidget(label('设置', 'title')); layout.addWidget(label('管理运行环境、默认路径和全局解算参数。'))
+        body = QWidget(); body.setObjectName('workspace')
+        self.pages.addWidget(body)
+        outer = QVBoxLayout(body); outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(0)
+        surface = QWidget(); surface.setObjectName('settingsSurface'); outer.addWidget(surface)
+        layout = QVBoxLayout(surface); layout.setContentsMargins(28, 24, 28, 16); layout.setSpacing(0)
+        layout.addWidget(label('设置', 'title')); layout.addSpacing(4)
+        layout.addWidget(label('管理运行环境、默认路径和全局解算参数。')); layout.addSpacing(16)
+        tabs = QTabWidget(); tabs.setObjectName('settingsTabs')
+        general_page, general_layout = self._settings_tab('常规')
+        solver_page = QWidget(); solver_page.setObjectName('settingsTabPage')
+        solver_layout = QVBoxLayout(solver_page); solver_layout.setContentsMargins(4, 12, 4, 0)
+        appearance_page, appearance_layout = self._settings_tab('外观')
+        update_page, update_layout = self._settings_tab('更新')
+        tabs.addTab(general_page, '常规')
+        tabs.addTab(solver_page, '解算')
+        tabs.addTab(appearance_page, '外观')
+        tabs.addTab(update_page, '更新')
+        layout.addWidget(tabs, 1)
+        self.settings_tabs = tabs
+        self.update_settings_page = update_page
         self.default_controls = {}
+        self.vggt_default_controls = {}
         def settings_form(title):
             group = QGroupBox(title); form = QFormLayout(group)
             form.setVerticalSpacing(14); form.setHorizontalSpacing(32)
@@ -755,96 +545,174 @@ class MainWindow(QMainWindow):
         saved_action = self.config.get('queue_power_action', 'shutdown')
         saved_index = self.power_action.findData(saved_action)
         self.power_action.setCurrentIndex(saved_index if saved_index >= 0 else 0)
-        self.power_action.currentIndexChanged.connect(self.update_queue_poweroff_label)
         self.update_queue_poweroff_label()
         form.addRow('完成队列后', self.power_action)
         form.addRow(label('主界面勾选“完成任务后：关机”或“完成任务后：休眠”后，队列自然完成时执行此动作；停止或异常中断不会执行。'))
+        self.queue_notifications = QCheckBox('完成队列后发送 Windows 系统通知')
+        self.queue_notifications.setChecked(self.config.get('queue_notifications', True) is not False)
+        self.queue_notifications.setToolTip('队列自然完成时显示系统通知；如果主界面勾选了完成后关机或休眠，则不发送通知。')
+        form.addRow(self.queue_notifications)
         self.environment_info = label('使用随软件提供的独立运行环境。'); form.addRow(self.environment_info)
-        form.addRow(button('重新检测运行环境', self.check_environment)); layout.addWidget(group)
-        group, form = settings_form('求解默认项')
-        self.settings_solver_quality = NoWheelComboBox()
-        for key, profile in SOLVER_PROFILES.items():
-            self.settings_solver_quality.addItem(profile['title'], key)
-        quality_index = self.settings_solver_quality.findData(self.defaults.solver_quality)
-        self.settings_solver_quality.setCurrentIndex(quality_index if quality_index >= 0 else 0)
-        self.default_controls['solver_quality'] = self.settings_solver_quality
-        form.addRow('求解优化档位', self.settings_solver_quality)
-        self.settings_quality_note = label(quality_note(self.defaults.solver_quality))
-        self.settings_quality_note.setWordWrap(True)
-        form.addRow('', self.settings_quality_note)
-        self.settings_solver_quality.currentIndexChanged.connect(
-            lambda: self.settings_quality_note.setText(
-                quality_note(self.settings_solver_quality.currentData())))
+        self.settings_cuda_decode = QCheckBox('优先使用 GPU 解码视频')
+        self.settings_cuda_decode.setChecked(self.defaults.cuda_decode)
+        self.settings_cuda_decode.setToolTip('两种解算器共用；不可用时自动改用 CPU 解码。')
+        self.default_controls['cuda_decode'] = self.settings_cuda_decode
+        form.addRow(self.settings_cuda_decode)
+        form.addRow(button('重新检测运行环境', self.check_environment)); general_layout.addWidget(group)
+        self.solver_settings_tabs = QTabWidget()
+        self.solver_settings_tabs.setObjectName('solverSettingsTabs')
+        self.solver_settings_tabs.setDocumentMode(True)
+        vggt_page, vggt_layout = self._settings_tab('VGGT-Omega')
+        glomap_page, glomap_layout = self._settings_tab('GLOMAP')
+        self.solver_settings_tabs.addTab(vggt_page, 'VGGT-Omega')
+        self.solver_settings_tabs.addTab(glomap_page, 'GLOMAP')
+        self.solver_settings_tabs.setCurrentIndex(0 if self.defaults.backend == 'vggt-omega' else 1)
+        solver_layout.addWidget(self.solver_settings_tabs)
+        group, form = settings_form('VGGT-Omega 模型')
+        model_directory = self.config.get('vggt_model_directory', '')
+        self.vggt_model_directory = QLineEdit(model_directory if isinstance(model_directory, str) else '')
+        self.vggt_model_directory.setReadOnly(True)
+        self.vggt_model_directory.setPlaceholderText('自动查找本地模型')
+        self.vggt_model_directory.setToolTip('选择包含 vggt_omega_1b_512.pt 的文件夹；模型可存放在其他磁盘，不会复制或重复下载。')
+        model_row = QHBoxLayout(); model_row.setSpacing(8); model_row.addWidget(self.vggt_model_directory, 1)
+        model_row.addWidget(button('选择目录…', self.browse_vggt_model_directory))
+        model_row.addWidget(button('自动查找', self.reset_vggt_model_directory))
+        form.addRow('模型目录', model_row)
+        self.vggt_model_status = label('尚未检测模型。', 'vggtAssetStatus')
+        self.vggt_model_details = label('')
+        self.vggt_model_details.setTextFormat(Qt.TextFormat.PlainText)
+        self.vggt_model_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow('检测状态', self.vggt_model_status)
+        form.addRow('', self.vggt_model_details)
+        self.vggt_check_button = button('重新检测模型', self.check_vggt_assets)
+        form.addRow('', self.vggt_check_button)
+        self.settings_vggt_quality = NoWheelComboBox()
+        for title, value in (('低 · 384 像素 / 每批 8 帧', 'fast'), ('中 · 512 像素 / 每批 12 帧', 'balanced'), ('高 · 512 像素 / 每批 20 帧', 'high')):
+            self.settings_vggt_quality.addItem(title, value)
+        self.settings_vggt_quality.setCurrentIndex(self.settings_vggt_quality.findData(self.solver_defaults['vggt-omega']['solver_quality']))
+        self.vggt_default_controls['solver_quality'] = self.settings_vggt_quality
+        form.addRow('默认推理档位', self.settings_vggt_quality)
+        self.settings_vggt_color = QCheckBox('生成彩色点云')
+        self.settings_vggt_color.setChecked(self.solver_defaults['vggt-omega']['color'])
+        self.vggt_default_controls['color'] = self.settings_vggt_color
+        form.addRow(self.settings_vggt_color)
+        vggt_layout.addWidget(group); vggt_layout.addStretch()
+        group, form = settings_form('GLOMAP 默认解算项')
         self.settings_max_size = QSpinBox(); self.settings_max_size.setRange(256, 16384)
-        self.settings_max_size.setValue(self.defaults.max_size)
+        self.settings_max_size.setValue(self.solver_defaults['glomap']['max_size'])
         self.default_controls['max_size'] = self.settings_max_size
-        form.addRow('SIFT 最大尺寸', self.settings_max_size)
+        form.addRow('特征提取最大尺寸', self.settings_max_size)
         self.settings_overlap = QSpinBox(); self.settings_overlap.setRange(1, 200)
-        self.settings_overlap.setValue(self.defaults.overlap)
+        self.settings_overlap.setValue(self.solver_defaults['glomap']['overlap'])
         self.default_controls['overlap'] = self.settings_overlap
         form.addRow('相邻匹配范围', self.settings_overlap)
         self.settings_gpu_min = QSpinBox(); self.settings_gpu_min.setRange(2, 1000000)
-        self.settings_gpu_min.setValue(self.defaults.gpu_min_images)
+        self.settings_gpu_min.setValue(self.solver_defaults['glomap']['gpu_min_images'])
         self.default_controls['gpu_min_images'] = self.settings_gpu_min
         form.addRow('GPU 最少图像', self.settings_gpu_min)
         self.settings_camera = NoWheelComboBox()
         self.settings_camera.addItem('自动估计畸变（默认）', 'radial')
         self.settings_camera.addItem('近似针孔（无畸变）', 'pinhole')
-        camera_index = self.settings_camera.findData(self.defaults.camera_mode)
+        camera_index = self.settings_camera.findData(self.solver_defaults['glomap']['camera_mode'])
         self.settings_camera.setCurrentIndex(camera_index if camera_index >= 0 else 0)
         self.default_controls['camera_mode'] = self.settings_camera
         form.addRow('相机模型', self.settings_camera)
-        self.settings_cuda_decode = QCheckBox('CUDA 视频解码（失败时沿用 CPU 解码回退）')
-        self.settings_cuda_decode.setChecked(self.defaults.cuda_decode)
-        self.default_controls['cuda_decode'] = self.settings_cuda_decode
-        form.addRow(self.settings_cuda_decode)
         self.settings_color = QCheckBox('点云取色')
-        self.settings_color.setChecked(self.defaults.color)
+        self.settings_color.setChecked(self.solver_defaults['glomap']['color'])
         self.default_controls['color'] = self.settings_color
         form.addRow(self.settings_color)
-        form.addRow(label('这些参数作为新建任务的默认值；历史任务会继续使用其保存的参数。'))
+        form.addRow(label('仅用于新建 GLOMAP 任务；已有任务保留原参数。'))
         self.smart_lens_default = QCheckBox('新建任务默认启用连续变焦优化（实验性）')
-        self.smart_lens_default.setChecked(self.defaults.smart_lens)
-        self.smart_lens_default.setToolTip('勾选后使用旧版 GLOMAP 分段焦距流程（实验性）；普通镜头和仅切镜视频使用标准 GLOMAP。')
+        self.smart_lens_default.setChecked(self.solver_defaults['glomap']['smart_lens'])
+        self.smart_lens_default.setToolTip('勾选后使用 GLOMAP 的实验性连续变焦分段流程；普通镜头不需要开启。')
         self.default_controls['smart_lens'] = self.smart_lens_default
         form.addRow(self.smart_lens_default)
         form.addRow(label('新建任务可单独调整；仅在同一镜头连续推拉变焦时启用。'))
-        layout.addWidget(group)
+        glomap_layout.addWidget(group); glomap_layout.addStretch()
         self.update_panel = UpdatePanel(ROOT, automatic=self.config.get('check_updates_on_startup', True) is not False,
                                        can_install=lambda: not self.busy,
                                        open_url=lambda url: QDesktopServices.openUrl(QUrl(url)))
         self.update_panel.update_available.connect(self.notify_update)
         self.update_panel.install_requested.connect(self.install_update)
-        layout.addWidget(self.update_panel)
+        update_layout.addWidget(self.update_panel)
         group, form = settings_form('界面主题')
-        self.theme_choice = QComboBox()
+        # Keep the combo as a compatibility/state adapter for existing
+        # settings files and save/restore code.  The visible control is the
+        # theme-card row below, so this adapter must not occupy a blank form
+        # row of its own.
+        self.theme_choice = QComboBox(self)
         self.theme_choice.addItem('自动（跟随系统）', 'auto')
         self.theme_choice.addItem('浅色', 'light')
         self.theme_choice.addItem('深色', 'dark')
         index = self.theme_choice.findData(self._theme_mode)
         self.theme_choice.setCurrentIndex(index if index >= 0 else 0)
         self.theme_choice.currentIndexChanged.connect(self.theme_choice_changed)
-        form.addRow('主题', self.theme_choice)
-        form.addRow(label('自动模式会随系统明暗主题变化。'))
-        layout.addWidget(group)
+        self.theme_choice.hide()
+        self._build_theme_cards(form)
+        form.addRow('', label('跟随系统会根据 Windows 当前的浅色或深色模式自动切换。'))
+        appearance_layout.addWidget(group)
+        group, form = settings_form('窗口背景')
+        self.ui_background_enabled_control = QCheckBox('启用自定义背景')
+        self.ui_background_enabled_control.setChecked(self.ui_background_enabled)
+        self.ui_background_enabled_control.setToolTip('让背景贯穿主界面，并通过透明前景层保持文字和控件清晰。')
+        form.addRow(self.ui_background_enabled_control)
+        self.ui_background_path_control = QLineEdit(self.ui_background_path)
+        self.ui_background_path_control.setReadOnly(True)
+        self.ui_background_path_control.setPlaceholderText('未选择图片')
+        bg_row = QHBoxLayout(); bg_row.addWidget(self.ui_background_path_control, 1)
+        bg_row.addWidget(button('选择图片…', self.browse_ui_background))
+        bg_row.addWidget(button('清除', self.clear_ui_background))
+        form.addRow('背景图片', bg_row)
+        self.ui_background_status = label('', 'backgroundError')
+        self.ui_background_status.hide(); form.addRow(self.ui_background_status)
+        self.ui_background_mode_control = NoWheelComboBox()
+        for title, value in BACKGROUND_MODES:
+            self.ui_background_mode_control.addItem(title, value)
+        self.ui_background_mode_control.setCurrentIndex(
+            self.ui_background_mode_control.findData(self.ui_background_mode))
+        form.addRow('图片适配', self.ui_background_mode_control)
+        self.ui_background_blur_control = QSpinBox(); self.ui_background_blur_control.setRange(0, 40); self.ui_background_blur_control.setSuffix(' px')
+        self.ui_background_blur_control.setValue(self.ui_background_blur)
+        self.ui_background_blur_control.setToolTip('0 为不模糊；数值越大，背景越柔和。')
+        form.addRow('高斯模糊', self.ui_background_blur_control)
+        self.ui_background_visibility_control = QSpinBox(); self.ui_background_visibility_control.setRange(0, 100); self.ui_background_visibility_control.setSuffix(' %')
+        self.ui_background_visibility_control.setValue(self.ui_background_visibility)
+        self.ui_background_visibility_control.setToolTip('控制背景图片的可见程度，前景控件不会随之变透明。')
+        form.addRow('背景可见度', self.ui_background_visibility_control)
+        form.addRow('', label('背景会贯穿主界面；模糊和可见度只作用于背景层，不会降低文字清晰度。'))
+        appearance_layout.addWidget(group)
         group, form = settings_form('Blender 版本')
         self.blender_cache_label = label(f'检测到 {len(self.blender_records)} 个 Blender 版本。' if self.blender_records else '启动时自动检测 Blender 版本。'); form.addRow('Blender 版本', self.blender_cache_label)
         row = QHBoxLayout(); row.setSpacing(8)
         self.blender_add_button = button('添加 Blender 安装目录…', self.add_blender_directory)
         row.addWidget(self.blender_add_button, 1)
         row.addWidget(button('重新扫描', self.cache_blender_versions))
-        form.addRow(row); layout.addWidget(group)
-        row = QHBoxLayout(); row.addStretch(); row.addWidget(button('保存设置', self.save_settings_clicked, True)); layout.addLayout(row)
-        self.settings_note = label(''); layout.addWidget(self.settings_note); layout.addStretch()
-        for control in self.default_controls.values():
+        form.addRow(row); general_layout.addWidget(group)
+        general_layout.addStretch(); appearance_layout.addStretch(); update_layout.addStretch()
+        footer = QWidget(); footer.setObjectName('settingsFooter')
+        row = QHBoxLayout(footer); row.setContentsMargins(28, 16, 40, 18); row.setSpacing(10)
+        row.addStretch(1)
+        self.settings_revert_button = button('还原修改', self.restore_settings_controls)
+        self.settings_save_button = button('保存设置', self.save_settings_clicked, True)
+        for control in (self.settings_revert_button, self.settings_save_button):
+            control.setMinimumWidth(88); control.setFixedHeight(36)
+        self.settings_revert_button.setEnabled(False); self.settings_save_button.setEnabled(False)
+        row.addWidget(self.settings_revert_button); row.addWidget(self.settings_save_button); layout.addWidget(footer)
+        for control in (*self.default_controls.values(), *self.vggt_default_controls.values()):
             if isinstance(control, QLineEdit): control.textChanged.connect(self.mark_settings_dirty)
             elif isinstance(control, QComboBox): control.currentIndexChanged.connect(self.mark_settings_dirty)
             elif isinstance(control, QCheckBox): control.stateChanged.connect(self.mark_settings_dirty)
             elif isinstance(control, QSpinBox): control.valueChanged.connect(self.mark_settings_dirty)
         self.reuse_failed_projects.stateChanged.connect(self.mark_settings_dirty)
         self.power_action.currentIndexChanged.connect(self.mark_settings_dirty)
+        self.queue_notifications.stateChanged.connect(self.mark_settings_dirty)
         self.update_panel.automatic.stateChanged.connect(self.mark_settings_dirty)
         self.theme_choice.currentIndexChanged.connect(self.mark_settings_dirty)
+        self.ui_background_enabled_control.stateChanged.connect(self._background_setting_changed)
+        self.ui_background_mode_control.currentIndexChanged.connect(self._background_setting_changed)
+        self.ui_background_blur_control.valueChanged.connect(self._background_setting_changed)
+        self.ui_background_visibility_control.valueChanged.connect(self._background_setting_changed)
+        self.vggt_model_directory.textChanged.connect(self.vggt_model_directory_changed)
         for group in body.findChildren(QGroupBox):
             form = group.layout()
             if not isinstance(form, QFormLayout):
@@ -852,6 +720,162 @@ class MainWindow(QMainWindow):
             for index in range(form.rowCount()):
                 item = form.itemAt(index, QFormLayout.ItemRole.LabelRole)
                 if item and item.widget(): item.widget().setMinimumWidth(190)
+        self._saved_settings = self.settings_values()
+        self.settings_dirty = False
+        self._settings_tab_index = tabs.currentIndex()
+        tabs.currentChanged.connect(self.settings_tab_changed)
+        self._solver_settings_tab_index = self.solver_settings_tabs.currentIndex()
+        self.solver_settings_tabs.currentChanged.connect(self.solver_settings_tab_changed)
+
+    def browse_vggt_model_directory(self):
+        directory = QFileDialog.getExistingDirectory(
+            self, '选择 VGGT-Omega 模型目录', self.vggt_model_directory.text() or str(ROOT))
+        if directory:
+            self.vggt_model_directory.setText(directory)
+
+    def reset_vggt_model_directory(self):
+        if self.vggt_model_directory.text():
+            self.vggt_model_directory.clear()
+        else:
+            self.check_vggt_assets()
+
+    def vggt_model_directory_changed(self, *_):
+        self.mark_settings_dirty()
+        self.check_vggt_assets()
+
+    def check_vggt_assets(self):
+        self.vggt_detection_generation += 1
+        generation = self.vggt_detection_generation
+        model_directory = self.vggt_model_directory.text().strip()
+        self.vggt_check_button.setEnabled(False)
+        self.vggt_model_status.setText('正在检测模型…')
+        self.vggt_model_status.setProperty('state', 'checking')
+        self.vggt_model_status.style().unpolish(self.vggt_model_status)
+        self.vggt_model_status.style().polish(self.vggt_model_status)
+        self.vggt_model_details.clear()
+        def work():
+            from vggt_runtime import inspect_assets
+            try:
+                report = inspect_assets(model_directory=model_directory, config_dir=self.config_dir)
+            except Exception as error:
+                report = dict(ready=False, configuration_error=str(error))
+            self.events.put(dict(type='vggt_assets', generation=generation,
+                                 model_directory=model_directory, report=report))
+        threading.Thread(target=work, daemon=True).start()
+
+    def display_vggt_assets(self, report):
+        self.vggt_check_button.setEnabled(True)
+        if report.get('configuration_error'):
+            title, details = '模型配置无法读取', report['configuration_error']
+        elif report.get('checkpoint_error'):
+            title, details = '模型未就绪', report['checkpoint_error']
+            if report.get('source_error'):
+                details += '\n' + report['source_error']
+        elif report.get('source_error'):
+            title = '模型已找到，运行组件缺失'
+            details = f"模型：{report['checkpoint']}\n{report['source_error']}"
+        else:
+            title = '模型已就绪（文件大小已检查）'
+            details = f"模型：{report['checkpoint']}\n来源：{report['checkpoint_origin']} · 运行组件已就绪"
+        if self.vggt_model_directory.text().strip() != self._saved_settings.get('vggt_model_directory', ''):
+            details += '\n目录已更改，保存设置后生效。'
+        self.vggt_model_status.setText(title)
+        self.vggt_model_status.setProperty('state', 'ready' if report.get('ready') else 'missing')
+        self.vggt_model_status.style().unpolish(self.vggt_model_status)
+        self.vggt_model_status.style().polish(self.vggt_model_status)
+        self.vggt_model_details.setText(details)
+
+    def _settings_tab(self, title):
+        page = QWidget(); page.setObjectName('settingsTabPage')
+        layout = QVBoxLayout(page); layout.setContentsMargins(4, 16, 4, 8); layout.setSpacing(16)
+        scroll = QScrollArea(); scroll.setObjectName('settingsTabScroll'); scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(page)
+        scroll.viewport().setObjectName('settingsScrollViewport')
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setMinimumSize(0, 0)
+        return scroll, layout
+
+    def _build_theme_cards(self, form):
+        """Create visual theme choices while keeping the persisted combo value."""
+        row = QHBoxLayout(); row.setSpacing(12); row.setContentsMargins(0, 8, 0, 4)
+        self.theme_cards = QButtonGroup(self)
+        self.theme_cards.setExclusive(True)
+        cards = (
+            ('light', '☀', '白天', '#f7f3fa', '#ffffff', '#d9d2df'),
+            ('dark', '☾', '夜间', '#24252a', '#17181c', '#3d414c'),
+            ('auto', '◐', '跟随系统', '#f7f3fa', '#24252a', '#8b74c8'),
+        )
+        for value, symbol, title, outer, inner, border in cards:
+            card = ThemeCard(value, title, outer, inner, border)
+            card.setProperty('themeValue', value)
+            card.clicked.connect(lambda checked=False, v=value: self._select_theme_card(v))
+            self.theme_cards.addButton(card); row.addWidget(card)
+            setattr(self, f'theme_card_{value}', card)
+        row.addStretch()
+        form.addRow('外观主题', row)
+        self._select_theme_card(self.theme_choice.currentData() or 'auto', mark_dirty=False)
+
+    def _select_theme_card(self, value, mark_dirty=True):
+        if not hasattr(self, 'theme_cards'):
+            return
+        card = next((button for button in self.theme_cards.buttons()
+                     if button.property('themeValue') == value), None)
+        if card is None:
+            value = 'auto'; card = next(button for button in self.theme_cards.buttons()
+                                       if button.property('themeValue') == value)
+        for button in self.theme_cards.buttons():
+            button.blockSignals(True); button.setChecked(button is card); button.blockSignals(False)
+        self.theme_choice.blockSignals(True)
+        index = self.theme_choice.findData(value)
+        if index >= 0: self.theme_choice.setCurrentIndex(index)
+        self.theme_choice.blockSignals(False)
+        self._theme_mode = value
+        self.apply_theme()
+        if mark_dirty: self.mark_settings_dirty()
+
+    def browse_ui_background(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, '选择界面背景图片', self.ui_background_path or str(ROOT),
+            '图片 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)')
+        if path:
+            self.ui_background_path_control.setText(path)
+            self.ui_background_enabled_control.setChecked(True)
+            self._background_setting_changed()
+
+    def clear_ui_background(self):
+        self.ui_background_path_control.clear()
+        self.ui_background_enabled_control.setChecked(False)
+        self._background_setting_changed()
+
+    def _background_setting_changed(self, *_):
+        self.ui_background_enabled = self.ui_background_enabled_control.isChecked()
+        self.ui_background_path = self.ui_background_path_control.text().strip()
+        self.ui_background_mode = self.ui_background_mode_control.currentData()
+        self.ui_background_blur = self.ui_background_blur_control.value()
+        self.ui_background_visibility = self.ui_background_visibility_control.value()
+        self.update_ui_background()
+        self.mark_settings_dirty()
+
+    def update_ui_background(self):
+        if self.backdrop is None:
+            return
+        was_active = not self.backdrop.isHidden() and not self.backdrop._pixmap.isNull()
+        active = apply_backdrop(self.backdrop, self.ui_background_settings(), self.selected_theme() == 'dark')
+        if hasattr(self, 'ui_background_status'):
+            self.ui_background_status.setText(self.backdrop.load_error)
+            self.ui_background_status.setVisible(bool(self.backdrop.load_error))
+        if was_active != active:
+            self.apply_theme()
+
+    def ui_background_settings(self):
+        return {
+            'enabled': self.ui_background_enabled,
+            'path': self.ui_background_path,
+            'mode': self.ui_background_mode,
+            'blur': self.ui_background_blur,
+            'visibility': self.ui_background_visibility,
+        }
 
     def build_about(self):
         from qt_about import about_page
@@ -864,9 +888,19 @@ class MainWindow(QMainWindow):
     def apply_theme(self):
         app = QApplication.instance()
         theme = self.selected_theme()
-        app.setStyleSheet(style_for_theme(theme))
+        backdrop = getattr(self, 'backdrop', None)
+        active = backdrop is not None and not backdrop.isHidden() and not backdrop._pixmap.isNull()
+        if (getattr(self, '_applied_theme_key', None) == (theme, active) and
+                getattr(app, '_seedom_style_key', None) == (theme, active)):
+            return
+        self._applied_theme_key = (theme, active)
+        app._seedom_style_key = (theme, active)
+        app.setStyleSheet(application_style(theme, active))
         apply_palette_and_titlebars(app, theme)
+        if backdrop is not None:
+            backdrop.set_visibility(self.ui_background_visibility, theme == 'dark')
         if hasattr(self, 'table'):
+            self.sticky_actions.setProperty('wallpaperActive', active)
             delegate = self.table.itemDelegate()
             if hasattr(delegate, 'refresh_theme'):
                 delegate.refresh_theme()
@@ -879,11 +913,15 @@ class MainWindow(QMainWindow):
 
     def theme_choice_changed(self, _index=0):
         self._theme_mode = self.theme_choice.currentData()
+        if hasattr(self, 'theme_cards'):
+            for card in self.theme_cards.buttons():
+                card.blockSignals(True); card.setChecked(card.property('themeValue') == self._theme_mode); card.blockSignals(False)
         self.apply_theme()
         self.mark_settings_dirty()
 
     def navigate_page(self, index):
         current = self.pages.currentIndex()
+        self.mark_settings_dirty()
         if current == 1 and index != current and self.settings_dirty:
             choice = self.prompt_unsaved_settings('设置页面有未保存的改动，要保存后再离开吗？')
             if choice == QMessageBox.StandardButton.Cancel:
@@ -898,7 +936,53 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
 
     def mark_settings_dirty(self, *_):
-        self.settings_dirty = True
+        if hasattr(self, '_saved_settings'):
+            self.settings_dirty = self.settings_values() != self._saved_settings
+            self.settings_save_button.setEnabled(self.settings_dirty)
+            self.settings_revert_button.setEnabled(self.settings_dirty)
+
+    def settings_values(self):
+        values = {}
+        for key, control in self.default_controls.items():
+            if isinstance(control, QCheckBox): values[key] = control.isChecked()
+            elif isinstance(control, QComboBox): values[key] = control.currentData()
+            elif isinstance(control, QLineEdit): values[key] = control.text().strip()
+            else: values[key] = control.value()
+        values.update(reuse_failed_projects=self.reuse_failed_projects.isChecked(),
+                      queue_notifications=self.queue_notifications.isChecked(),
+                      vggt_quality=self.settings_vggt_quality.currentData(),
+                      vggt_color=self.settings_vggt_color.isChecked(),
+                      queue_power_action=self.power_action.currentData(),
+                      check_updates_on_startup=self.update_panel.automatic.isChecked(),
+                      vggt_model_directory=self.vggt_model_directory.text().strip(),
+                      theme_mode=self.theme_choice.currentData(),
+                      ui_background_enabled=self.ui_background_enabled_control.isChecked(),
+                      ui_background_path=self.ui_background_path_control.text().strip(),
+                      ui_background_mode=self.ui_background_mode_control.currentData(),
+                      ui_background_blur=self.ui_background_blur_control.value(),
+                      ui_background_visibility=self.ui_background_visibility_control.value())
+        return values
+
+    def settings_tab_changed(self, index):
+        self._settings_tab_changed(self.settings_tabs, '_settings_tab_index', index)
+
+    def solver_settings_tab_changed(self, index):
+        self._settings_tab_changed(self.solver_settings_tabs, '_solver_settings_tab_index', index)
+
+    def _settings_tab_changed(self, tabs, index_attribute, index):
+        previous = getattr(self, index_attribute)
+        self.mark_settings_dirty()
+        if self.pages.currentIndex() == 1 and index != previous and self.settings_dirty:
+            choice = self.prompt_unsaved_settings('当前设置有未保存的改动，要保存后切换分类吗？')
+            if choice == QMessageBox.StandardButton.Cancel or (
+                    choice == QMessageBox.StandardButton.Save and not self.save_settings_clicked()):
+                tabs.blockSignals(True)
+                tabs.setCurrentIndex(previous)
+                tabs.blockSignals(False)
+                return
+            if choice == QMessageBox.StandardButton.Discard:
+                self.restore_settings_controls()
+        setattr(self, index_attribute, index)
 
     def prompt_unsaved_settings(self, message):
         dialog = QMessageBox(self)
@@ -915,15 +999,22 @@ class MainWindow(QMainWindow):
         return dialog.exec()
 
     def restore_settings_controls(self):
-        controls = list(self.default_controls.values())
+        previous_gpu = self.gpu_choice.currentData()
+        controls = [*self.default_controls.values(), *self.vggt_default_controls.values()]
         for control in controls:
             control.blockSignals(True)
         self.reuse_failed_projects.blockSignals(True)
         self.power_action.blockSignals(True)
+        self.queue_notifications.blockSignals(True)
         self.update_panel.automatic.blockSignals(True)
+        self.vggt_model_directory.blockSignals(True)
+        self.ui_background_enabled_control.blockSignals(True)
+        self.ui_background_mode_control.blockSignals(True)
+        self.ui_background_blur_control.blockSignals(True)
+        self.ui_background_visibility_control.blockSignals(True)
         try:
             for key, control in self.default_controls.items():
-                value = getattr(self.defaults, key)
+                value = self.solver_defaults['glomap'].get(key, getattr(self.defaults, key))
                 if isinstance(control, QLineEdit):
                     control.setText(str(value))
                 elif isinstance(control, QComboBox):
@@ -937,21 +1028,57 @@ class MainWindow(QMainWindow):
             saved_action = self.config.get('queue_power_action', 'shutdown')
             index = self.power_action.findData(saved_action)
             self.power_action.setCurrentIndex(index if index >= 0 else 0)
+            self.queue_notifications.setChecked(self.config.get('queue_notifications', True) is not False)
             self.update_panel.automatic.setChecked(self.config.get('check_updates_on_startup', True) is not False)
+            self.vggt_model_directory.setText(str(self.config.get('vggt_model_directory', '') or ''))
+            self.ui_background_enabled_control.setChecked(self.config.get('ui_background_enabled') is True)
+            self.ui_background_path_control.setText(str(self.config.get('ui_background_path', '') or ''))
+            index = self.ui_background_mode_control.findData(self.config.get('ui_background_mode', 'fill'))
+            self.ui_background_mode_control.setCurrentIndex(index if index >= 0 else 0)
+            try:
+                blur = int(self.config.get('ui_background_blur', 12))
+            except (TypeError, ValueError):
+                blur = 12
+            try:
+                visibility = int(self.config.get('ui_background_visibility', 18))
+            except (TypeError, ValueError):
+                visibility = 18
+            self.ui_background_blur_control.setValue(max(0, min(40, blur)))
+            self.ui_background_visibility_control.setValue(max(0, min(100, visibility)))
             saved_theme = self.config.get('theme_mode', 'auto')
             index = self.theme_choice.findData(saved_theme)
             self.theme_choice.setCurrentIndex(index if index >= 0 else 0)
-            self.settings_quality_note.setText(quality_note(self.defaults.solver_quality))
+            if hasattr(self, 'theme_cards'):
+                self._select_theme_card(self.theme_choice.currentData() or 'auto', mark_dirty=False)
+            self.settings_vggt_quality.setCurrentIndex(self.settings_vggt_quality.findData(self.solver_defaults['vggt-omega']['solver_quality']))
+            self.settings_vggt_color.setChecked(self.solver_defaults['vggt-omega']['color'])
         finally:
             for control in controls:
                 control.blockSignals(False)
             self.reuse_failed_projects.blockSignals(False)
             self.power_action.blockSignals(False)
+            self.queue_notifications.blockSignals(False)
             self.update_panel.automatic.blockSignals(False)
+            self.vggt_model_directory.blockSignals(False)
+            self.ui_background_enabled_control.blockSignals(False)
+            self.ui_background_mode_control.blockSignals(False)
+            self.ui_background_blur_control.blockSignals(False)
+            self.ui_background_visibility_control.blockSignals(False)
+        self.ui_background_enabled = self.ui_background_enabled_control.isChecked()
+        self.ui_background_path = self.ui_background_path_control.text().strip()
+        self.ui_background_mode = self.ui_background_mode_control.currentData()
+        self.ui_background_blur = self.ui_background_blur_control.value()
+        self.ui_background_visibility = self.ui_background_visibility_control.value()
         self.update_queue_poweroff_label()
         self._theme_mode = self.theme_choice.currentData()
-        self.apply_theme()
+        self.update_ui_background()
+        self._saved_settings = self.settings_values()
         self.settings_dirty = False
+        self.settings_save_button.setEnabled(False); self.settings_revert_button.setEnabled(False)
+        self.sync_queue_notification_icon()
+        self.check_vggt_assets()
+        if self.background and previous_gpu != self.gpu_choice.currentData():
+            self.check_environment()
 
     def notify_update(self, version):
         self.sidebar_update.setText(f'更新至 {version}')
@@ -959,7 +1086,13 @@ class MainWindow(QMainWindow):
 
     def show_updates(self, check=False):
         self.nav_group.button(1).click()
-        self.pages.widget(1).ensureWidgetVisible(self.update_panel)
+        if self.pages.currentIndex() != 1:
+            return
+        if hasattr(self, 'settings_tabs') and hasattr(self, 'update_settings_page'):
+            self.settings_tabs.setCurrentWidget(self.update_settings_page)
+            if self.settings_tabs.currentWidget() is not self.update_settings_page:
+                return
+        self.update_settings_page.ensureWidgetVisible(self.update_panel)
         if check:
             self.update_panel.check_updates()
 
@@ -993,7 +1126,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         self.selection_actions = {}
         for key, title, callback in [('open_blend', '打开 Blender 文件…', self.open_blend), ('logs', '打开任务日志目录', self.open_task_logs),
-            ('log_window', '查看运行日志…', self.open_logs), ('source', '打开素材位置', self.open_source), ('sequence', '打开导出序列帧', self.open_sequence),
+            ('source', '打开素材位置', self.open_source), ('sequence', '打开导出序列帧', self.open_sequence),
             ('rename', '重命名', self.rename_selected), ('copy', '复制结果路径', self.copy_result), ('remove', '从队列移除所选任务', self.remove_selected),
             ('archive', '移入项目回收目录…', self.archive_selected)]:
             action = menu.addAction(title, callback); self.selection_actions[key] = action
@@ -1031,8 +1164,9 @@ class MainWindow(QMainWindow):
             if record: row['name'] = record['name']
             if row['state'] == '完成' and not (record['ready'] if record else model_ready(result)):
                 row['state'] = '文件不完整'
-            row['settings'] = f"{options['fps']:g} fps" if options['fps'] else '原始帧率'
-            row['settings'] += f" / {options.get('image_scale', 1):g}×"
+            row['settings'] = ('单张图片 · 静态相机' if options.get('input_type') == 'image' else
+                               (f"{options['fps']:g} fps" if options['fps'] else '原始帧率') +
+                               f" / {options.get('image_scale', 1):g}×")
             rows.append(row)
         for record in self.records.values():
             if record['id'] in seen: continue
@@ -1044,7 +1178,8 @@ class MainWindow(QMainWindow):
                 record=record, state='完成' if record['ready'] else '文件不完整', exports=record['exports'],
                 date=record.get('created', record['completed']), solver=result.get('backend', '未知'),
                 bytes=record.get('bytes'), queued=False,
-                settings=(f'{fps:g} fps' if fps else '原始帧率') + f" / {settings.get('image_scale', 1):g}×"))
+                settings=('单张图片 · 静态相机' if result.get('input_type') == 'image' else
+                          (f'{fps:g} fps' if fps else '原始帧率') + f" / {settings.get('image_scale', 1):g}×")))
         rows.sort(key=lambda row: 0 if row['state'] == '运行中' else
                   1 if row.get('queued') and row['state'] in MOVABLE_STATES else 2)
         for row in rows:
@@ -1069,15 +1204,6 @@ class MainWindow(QMainWindow):
         self.proxy.query = self.search.text().strip().casefold(); self.proxy.state = self.filters.checkedButton().text()
         self.proxy.endFilterChange(QSortFilterProxyModel.Direction.Rows); self.update_empty(); self.update_details()
 
-    def apply_sort(self, *_):
-        if hasattr(self, 'table') and self.sort_box.currentData() is not None:
-            column, order = self.sort_box.currentData()
-            self.table.sortByColumn(column, order)
-
-    def sort_indicator_changed(self, column, order):
-        index = next((i for i in range(self.sort_box.count()) if self.sort_box.itemData(i)[0] == column and self.sort_box.itemData(i)[1] == order), -1)
-        self.sort_box.blockSignals(True); self.sort_box.setCurrentIndex(index); self.sort_box.blockSignals(False)
-
     def update_priority_buttons(self):
         ids = [row['id'] for row in self.selected_rows()]
         self.priority_up.setEnabled(not self.exporting and self.tasks.can_move(ids, -1))
@@ -1086,7 +1212,7 @@ class MainWindow(QMainWindow):
     def move_selected(self, direction):
         ids = [row['id'] for row in self.selected_rows()]
         if self.exporting or not self.tasks.move(ids, direction): return
-        self.sort_box.setCurrentIndex(0)
+        self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
         self.persist_tasks(); self.rebuild_rows()
         selected = self.table.selectionModel().selectedRows()
         if selected: self.table.scrollTo(selected[0])
@@ -1115,11 +1241,13 @@ class MainWindow(QMainWindow):
     def open_selected_log_view(self):
         row = self.selected()
         if not row: return
-        if row['state'] == '运行中': self.open_logs(); return
         path = Path(self.task_log_path())
-        dialog = QDialog(self); dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog = RoundedDialog(self); dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setWindowTitle('任务日志 · ' + row['name']); dialog.resize(940, 580)
-        layout = QVBoxLayout(dialog); layout.setContentsMargins(20, 16, 20, 20)
+        root = QVBoxLayout(dialog); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
+        root.addWidget(install_window_chrome(dialog, title='任务日志'))
+        body = QWidget(); root.addWidget(body, 1)
+        layout = QVBoxLayout(body); layout.setContentsMargins(20, 12, 20, 20)
         head = QHBoxLayout(); head.addWidget(label('任务日志', 'sectionTitle')); head.addStretch()
         head.addWidget(button('打开完整日志目录', lambda: self.open_path(path))); layout.addLayout(head)
         layout.addWidget(label(str(path)))
@@ -1138,12 +1266,21 @@ class MainWindow(QMainWindow):
                 pending.put(''.join(pieces) or '尚无日志文件。')
             except OSError as error: pending.put(str(error))
         timer = QTimer(dialog); timer.setInterval(100)
+        reading = True
+        last_read = time.monotonic()
         def receive():
+            nonlocal reading, last_read
             if not pending.empty():
                 text = pending.get_nowait()
                 # Bound line length as well as total memory to keep wrapping responsive.
                 text = '\n'.join(line[:2000] + ('…' if len(line) > 2000 else '') for line in text.splitlines())
-                preview.setPlainText(text); preview.verticalScrollBar().setValue(preview.verticalScrollBar().maximum()); timer.stop()
+                preview.setPlainText(text); preview.verticalScrollBar().setValue(preview.verticalScrollBar().maximum())
+                reading = False
+                if self.tasks.snapshot().get(row['id'], {}).get('state') != '运行中':
+                    timer.stop()
+            if timer.isActive() and not reading and time.monotonic() - last_read >= 1:
+                reading = True; last_read = time.monotonic()
+                threading.Thread(target=work, daemon=True).start()
         timer.timeout.connect(receive); timer.start(); threading.Thread(target=work, daemon=True).start(); dialog.show()
 
     def update_empty(self):
@@ -1153,6 +1290,7 @@ class MainWindow(QMainWindow):
 
     def update_details(self, *_):
         row = self.selected(); rows = self.selected_rows()
+        self.collapsed_detail_name.setFullText(f"{row['name']} · {row['state']}" if row else f'已选择 {len(rows)} 项任务' if rows else '未选择任务')
         self.update_priority_buttons()
         self.detail_title.setFullText(row['name'] if row else f'已选择 {len(rows)} 项任务' if rows else '任务详情')
         self.detail_title.setToolTip(row['name'] if row else '')
@@ -1261,8 +1399,11 @@ class MainWindow(QMainWindow):
         if isinstance(paths, bool): paths = None
         self.ensure_blender_versions()
         dialog = TaskDialog(self, self.defaults, paths=paths,
+                            solver_defaults=self.solver_defaults,
                             blender_records=self.blender_records, blender_settings=self.config,
-                            name_validator=self.tasks.validate_names, hardware_profile=self.hardware_profile)
+                            name_validator=self.tasks.validate_names, hardware_profile=self.hardware_profile,
+                            ui_background=self.ui_background_settings(),
+                            dark_theme=self.selected_theme() == 'dark')
         self.active_task_dialog = dialog
         try: accepted = dialog.exec() == QDialog.DialogCode.Accepted
         finally: self.active_task_dialog = None
@@ -1291,8 +1432,11 @@ class MainWindow(QMainWindow):
         try:
             self.ensure_blender_versions()
             dialog = TaskDialog(self, Options(**job['options']), job=job,
+                                solver_defaults=self.solver_defaults,
                                 blender_records=self.blender_records, blender_settings=self.config,
-                                name_validator=self.tasks.validate_names, hardware_profile=self.hardware_profile)
+                                name_validator=self.tasks.validate_names, hardware_profile=self.hardware_profile,
+                                ui_background=self.ui_background_settings(),
+                                dark_theme=self.selected_theme() == 'dark')
             self.active_task_dialog = dialog
             try: accepted = dialog.exec() == QDialog.DialogCode.Accepted
             finally: self.active_task_dialog = None
@@ -1300,11 +1444,11 @@ class MainWindow(QMainWindow):
                 data = dialog.result_data
                 blender = data.get('blender') if data['auto_blender'] else None
                 if data['auto_blender'] and not blender: return
-                name = data['name'] or Path(job['path']).stem
+                name = data['name'] or Path(data['paths'][0]).stem
                 self.tasks.validate_names([name], ignore_id=row['id'])
                 if blender:
                     self.remember_blender_settings(blender)
-                self.tasks.end_edit(dict(name=name,
+                self.tasks.end_edit(dict(name=name, path=data['paths'][0],
                     options=asdict(data['options']), blender=blender, state=job['state'], error=''))
             else: self.tasks.end_edit()
         finally:
@@ -1316,7 +1460,7 @@ class MainWindow(QMainWindow):
         if isinstance(ids, bool): ids = None
         if self.tasks.start(ids):
             self.active_progress = None
-            self.phase_progress.hide(); self.progress_note.hide()
+            self.progress.clear_phase_progress(); self.progress_note.hide()
             self.estimate_generation += 1
             self.started = time.perf_counter(); self.progress.setRange(0, 5); self.progress.setValue(0); self.state_label.setText('正在启动任务队列…'); self.rebuild_rows(); self.persist_tasks()
         else: QMessageBox.information(self, '没有待处理任务', '请添加新任务，或选择等待、失败、已停止的任务。')
@@ -1482,6 +1626,7 @@ class MainWindow(QMainWindow):
     def remember_blender_settings(self, settings):
         self.config.update(blender_path=settings['path'], blender_paths=settings.get('paths', []),
             blender_records=self.blender_records, blender_fps=settings['fps'],
+            blender_fps_mode=settings.get('fps_mode', 'custom'),
             blender_as_mesh=settings['as_mesh'], blender_draw_points=settings['draw_points'],
             blender_suppress_warnings=settings['suppress_warnings'],
             blender_background_images=settings['background_images'],
@@ -1507,7 +1652,7 @@ class MainWindow(QMainWindow):
         from blender_export import export_blender
         pipeline = Pipeline(Options(), self.events.put); self.export_pipeline = pipeline; self.exporting = True
         self.started = time.perf_counter(); self.progress.setRange(0, 0)
-        self.active_progress = None; self.phase_progress.hide(); self.progress_note.hide()
+        self.active_progress = None; self.progress.clear_phase_progress(); self.progress_note.hide()
         self.state_label.setText('正在启动 Blender…'); self.update_busy(); self.update_details()
         def work():
             try:
@@ -1535,33 +1680,6 @@ class MainWindow(QMainWindow):
         try:
             with (LOGS / 'session.log').open('a', encoding='utf-8') as stream: stream.write(text)
         except OSError: pass
-        preview = ''.join(line if len(line) < 2000 else line[:2000] + '…[完整内容见日志文件]\n' for line in text[-131072:].splitlines(keepends=True))
-        self.log_lines.append(preview); self.log_chars += len(preview)
-        while self.log_chars > 131072 or len(self.log_lines) > 1024:
-            self.log_chars -= len(self.log_lines.popleft())
-        if self.log_widget:
-            cursor = self.log_widget.textCursor(); cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.insertText(preview)
-            excess = self.log_widget.document().characterCount() - 1 - 131072
-            if excess > 0:
-                cursor.movePosition(QTextCursor.MoveOperation.Start)
-                cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor, excess)
-                cursor.removeSelectedText()
-            self.log_widget.verticalScrollBar().setValue(self.log_widget.verticalScrollBar().maximum())
-
-    def open_logs(self):
-        if self.log_dialog:
-            self.log_dialog.show(); self.log_dialog.raise_(); return
-        dialog = QDialog(self); dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose); dialog.setWindowTitle('运行日志 · ' + APP_NAME); dialog.resize(960, 580)
-        layout = QVBoxLayout(dialog); layout.setContentsMargins(20, 16, 20, 20)
-        row = QHBoxLayout(); row.addWidget(label('运行日志', 'sectionTitle')); row.addStretch(); row.addWidget(button('打开日志目录', self.open_task_logs)); layout.addLayout(row)
-        layout.addWidget(label('仅预览最近 128 KiB；完整日志持续保存到磁盘。历史任务请打开对应日志目录。'))
-        text = QPlainTextEdit(); text.setReadOnly(True); text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth); text.setFont(QFont('Consolas', 10)); text.document().setMaximumBlockCount(1500)
-        text.setPlainText(''.join(self.log_lines) or '尚无运行日志。'); layout.addWidget(text, 1)
-        self.log_dialog, self.log_widget = dialog, text
-        dialog.destroyed.connect(self.log_destroyed); dialog.show()
-
-    def log_destroyed(self, *_): self.log_dialog = self.log_widget = None
 
     def schedule_estimate(self):
         self.estimate_generation += 1
@@ -1655,6 +1773,19 @@ class MainWindow(QMainWindow):
                 self.blender_pending.put(error)
         threading.Thread(target=work, daemon=True).start()
 
+    def commit_blender_records(self, records, preferred=None):
+        previous_config, previous_records = dict(self.config), self.blender_records
+        selected = next((record for record in records if record['path'].casefold() == str(preferred or '').casefold()),
+                        records[0] if records else None)
+        self.blender_records = records
+        self.config.update(blender_records=records, blender_paths=[record['path'] for record in records],
+                           blender_path=selected['path'] if selected else '')
+        try:
+            self.save_preferences()
+        except (OSError, ValueError):
+            self.config, self.blender_records = previous_config, previous_records
+            raise
+
     def ensure_blender_versions(self):
         """Use the startup cache; a first task may synchronously finish discovery."""
         if self.blender_records:
@@ -1664,11 +1795,7 @@ class MainWindow(QMainWindow):
         except Exception:
             records = []
         if records:
-            self.blender_records = records
-            self.config.update(blender_records=records,
-                               blender_paths=[record['path'] for record in records],
-                               blender_path=records[0]['path'])
-            self.save_preferences()
+            self.commit_blender_records(records, self.config.get('blender_path'))
         elif self.blender_records:
             self.blender_records = [record for record in self.blender_records
                                     if Path(record['path']).is_file()]
@@ -1693,15 +1820,10 @@ class MainWindow(QMainWindow):
                 records = [record for record in self.blender_records
                            if record['path'].casefold() != result['path'].casefold()]
                 records.append(result)
-                previous = self.blender_records
-                self.blender_records = records
-                self.config.update(blender_records=records,
-                                   blender_paths=[record['path'] for record in records],
-                                   blender_path=result['path'])
                 try:
-                    self.save_preferences()
+                    self.commit_blender_records(records, result['path'])
                 except OSError as error:
-                    self.blender_records = previous
+                    self.blender_cache_label.setText('添加失败，已保留原 Blender 设置。')
                     self.show_error(f'Blender 已验证，但设置保存失败：{error}')
                 else:
                     self.blender_cache_label.setText(f'检测到 {len(records)} 个 Blender 版本；已保存 {result["version"]}。')
@@ -1712,16 +1834,12 @@ class MainWindow(QMainWindow):
             if isinstance(blender_result, list):
                 if blender_result:
                     found_paths = {record['path'].casefold() for record in blender_result}
-                    self.blender_records = blender_result + [record for record in self.blender_records
+                    records = blender_result + [record for record in self.blender_records
                         if record['path'].casefold() not in found_paths and Path(record['path']).is_file()]
                     preferred = self.config.get('blender_path')
-                    selected = next((r for r in self.blender_records
-                                     if r['path'].casefold() == str(preferred or '').casefold()), self.blender_records[0])
-                    self.config.update(blender_records=self.blender_records,
-                                       blender_paths=[r['path'] for r in self.blender_records],
-                                       blender_path=selected['path'])
-                    try: self.save_preferences()
-                    except OSError: pass
+                    try: self.commit_blender_records(records, preferred)
+                    except OSError as error:
+                        chunks.append(f'[Blender 版本保存失败，保留原设置] {error}\n')
                 else:
                     self.blender_records = [record for record in self.blender_records
                                             if Path(record['path']).is_file()]
@@ -1755,6 +1873,7 @@ class MainWindow(QMainWindow):
                     self.state_label.setText(event['text'] + f" · 阶段 {event['index']}/{event['total']}")
                     self.progress.setRange(0, 5)
                     self.progress.setValue(event['index'] - 1)
+                    self.progress.clear_phase_progress()
                 with self.tasks.condition:
                     if iid in self.tasks.jobs: self.tasks.jobs[iid].update(stage=event['text'], progress=event['index'] - 1)
                 dirty = True
@@ -1765,11 +1884,9 @@ class MainWindow(QMainWindow):
                 detail = ' · ' + event['detail'] if event['detail'] else ''
                 self.state_label.setText(f"阶段 {event['step']}/{event['steps']} · {event['text']}{detail}")
                 self.progress.setRange(0, 1000); self.progress.setValue(round(event['overall'] * 1000))
-                self.progress.setToolTip('按流程阶段推进，不代表耗时百分比。')
                 fraction = event['fraction']
-                self.phase_progress.setRange(0, 0 if fraction is None else 1000)
-                if fraction is not None: self.phase_progress.setValue(round(fraction * 1000))
-                self.phase_progress.show(); self.progress_note.show()
+                self.progress.set_phase_progress(fraction)
+                self.progress_note.show()
                 with self.tasks.condition:
                     if iid in self.tasks.jobs:
                         self.tasks.jobs[iid].update(stage=event['text'] + detail, progress=event['overall'] * 5)
@@ -1777,8 +1894,15 @@ class MainWindow(QMainWindow):
             elif kind == 'blender_progress':
                 self.state_label.setText(event['text'])
                 percent = event['percent']
-                self.progress.setRange(0, 100 if percent else 0)
-                if percent: self.progress.setValue(percent)
+                if self.active_progress and not self.exporting:
+                    steps = self.active_progress['steps']
+                    overall = (steps - 1 + percent / 100) / steps
+                    self.progress.setRange(0, 1000)
+                    self.progress.setValue(max(self.progress.value(), round(overall * 1000)))
+                else:
+                    self.progress.setRange(0, 100 if percent else 0)
+                    if percent: self.progress.setValue(percent)
+                self.progress.set_phase_progress(percent / 100 if percent else None)
                 with self.tasks.condition:
                     if iid in self.tasks.jobs:
                         self.tasks.jobs[iid]['stage'] = event['text']; dirty = True
@@ -1792,11 +1916,12 @@ class MainWindow(QMainWindow):
                 if event.get('state') == '运行中':
                     self.active_progress = None; self.active_progress_iid = iid
                     self.progress_log_at = time.monotonic()
-                    self.phase_progress.hide(); self.progress_note.hide()
+                    self.progress.setRange(0, 5); self.progress.setValue(0)
+                    self.progress.clear_phase_progress(); self.progress_note.hide()
                     self.estimate_label.setText('当前任务剩余时间将按阶段进度实时更新；此估时不含后续排队任务。')
                     self.estimate_generation += 1
                 elif iid == self.active_progress_iid:
-                    self.active_progress = None; self.phase_progress.hide()
+                    self.active_progress = None; self.progress.clear_phase_progress()
                     if event.get('state') == '完成':
                         self.progress.setRange(0, 1000); self.progress.setValue(1000)
                     self.progress_note.setText(event.get('state', ''))
@@ -1815,16 +1940,19 @@ class MainWindow(QMainWindow):
                 metrics = event.get('metrics', {})
                 chunks.append(f"[完成] {metrics.get('registered_images', '?')} 注册帧 / {metrics.get('points', '?')} 点\n{event['model']}\n")
             elif kind in ('finished', 'export_finished'):
-                self.active_progress = None; self.phase_progress.hide(); self.progress_note.hide()
+                self.active_progress = None; self.progress.clear_phase_progress(); self.progress_note.hide()
                 if kind == 'export_finished':
                     self.progress.setRange(0, 5)
                     self.exporting = False; self.export_pipeline = None
                     self.progress.setValue(5 if event.get('success') else 0)
                 self.state_label.setText(event['text']); self.persist_tasks(); self.refresh_projects(); self.schedule_estimate(); dirty = True
                 if kind == 'finished' and event.get('completed') and self.auto_poweroff.isChecked():
-                    action = self.power_action.currentData() or self.config.get('queue_power_action', 'shutdown')
+                    action = self.config.get('queue_power_action', 'shutdown')
                     self.state_label.setText(f"{event['text']} · 即将{power_action_label(action)}")
                     QTimer.singleShot(800, lambda a=action: self.perform_queue_power_action(a))
+                elif (kind == 'finished' and event.get('completed') and
+                      self.queue_notifications.isChecked()):
+                    self.send_queue_notification(event.get('text', '队列处理完成'))
             elif kind == 'projects':
                 self.project_loading = False; self.refresh_button.setEnabled(True)
                 self.records = {r['id']: r for r in event['records']}
@@ -1844,6 +1972,10 @@ class MainWindow(QMainWindow):
                 self.hardware_label.setFullText(event['summary'])
                 self.hardware_label.setToolTip(f"{event['summary']}\n{event['text']}")
                 self.environment_info.setText(event['text']); self.schedule_estimate()
+            elif kind == 'vggt_assets':
+                if (event['generation'] == self.vggt_detection_generation and
+                        event['model_directory'] == self.vggt_model_directory.text().strip()):
+                    self.display_vggt_assets(event['report'])
             elif kind == 'estimate' and event['generation'] == self.estimate_generation and not self.busy:
                 self.estimate_label.setText(event['text']); self.estimate_label.setToolTip(event['text'])
             elif kind == 'queue_wait': self.update_busy()
@@ -1860,14 +1992,27 @@ class MainWindow(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, '默认输出目录', control.text()) if key == 'output_root' else QFileDialog.getOpenFileName(self, '选择 Python', control.text(), 'Python (python.exe)')[0]
         if path: control.setText(path)
 
-    def read_defaults(self):
+    def read_solver_defaults(self):
+        values = {backend: dict(items) for backend, items in self.solver_defaults.items()}
+        for key in SOLVER_KEYS['glomap']:
+            control = self.default_controls[key]
+            values['glomap'][key] = (control.isChecked() if isinstance(control, QCheckBox) else
+                                    control.currentData() if isinstance(control, QComboBox) else control.value())
+        values['vggt-omega'].update(solver_quality=self.settings_vggt_quality.currentData(),
+                                  color=self.settings_vggt_color.isChecked())
+        for backend in values:
+            options_for_solver(Options(), values, backend)
+        return values
+
+    def read_defaults(self, solver_defaults=None):
         values = asdict(self.defaults)
         for key, control in self.default_controls.items():
+            if key in SOLVER_KEYS['glomap']: continue
             if isinstance(control, QCheckBox): values[key] = control.isChecked()
             elif isinstance(control, QComboBox): values[key] = control.currentData()
             elif isinstance(control, QLineEdit): values[key] = control.text().strip()
             else: values[key] = control.value()
-        options = Options(**values); Pipeline(options).preflight()
+        options = options_for_solver(Options(**values), solver_defaults or self.read_solver_defaults(), values['backend'])
         if not options.output_root: raise ValueError('默认输出目录不能为空。')
         return options
 
@@ -1876,14 +2021,15 @@ class MainWindow(QMainWindow):
         data['solver_selection_revision'] = SOLVER_SELECTION_REVISION
         data.pop('log_retention_days', None)
         data['blender_records'] = self.blender_records
+        data['solver_defaults'] = self.solver_defaults
         for key in ('python', 'output_root'): data[key] = portable_path(data[key])
         data['backend_label'] = SOLVER_CHOICES[self.defaults.backend]
         data['camera_label'] = '近似针孔（无畸变）' if self.defaults.camera_mode == 'pinhole' else '自动估计畸变（默认）'
         if hasattr(self, 'auto_poweroff'):
             data['auto_poweroff_after_queue'] = self.auto_poweroff.isChecked()
-        if hasattr(self, 'power_action'):
-            data['queue_power_action'] = self.power_action.currentData() or 'shutdown'
         data['theme_mode'] = self.config.get('theme_mode', self._theme_mode)
+        # Background scans/queue actions also save preferences. Do not commit
+        # an unfinished settings form through those unrelated operations.
         atomic_write_json(self.settings_path, data)
         self.config = data
 
@@ -1895,11 +2041,32 @@ class MainWindow(QMainWindow):
             self.state_label.setText(f'自动关机设置保存失败：{error}')
 
     def update_queue_poweroff_label(self, _index=0):
-        action = self.power_action.currentData() if hasattr(self, 'power_action') else self.config.get('queue_power_action', 'shutdown')
+        action = self.config.get('queue_power_action', 'shutdown')
         self.auto_poweroff.setText(f'完成任务后：{power_action_label(action)}')
+
+    def sync_queue_notification_icon(self):
+        """Show the Windows notification-area icon only while notifications are enabled."""
+        if not hasattr(self, 'queue_notification_icon') or not hasattr(self, 'queue_notifications'):
+            return
+        if self.queue_notifications.isChecked() and QSystemTrayIcon.isSystemTrayAvailable():
+            self.queue_notification_icon.show()
+        else:
+            self.queue_notification_icon.hide()
+
+    def send_queue_notification(self, message):
+        if (not self.queue_notifications.isChecked() or self.auto_poweroff.isChecked() or
+                not QSystemTrayIcon.isSystemTrayAvailable()):
+            return False
+        self.sync_queue_notification_icon()
+        self.queue_notification_icon.showMessage(
+            APP_NAME, str(message or '队列处理完成'),
+            QSystemTrayIcon.MessageIcon.Information, 10000)
+        return True
 
     def perform_queue_power_action(self, action):
         if self.busy or not self.auto_poweroff.isChecked():
+            return
+        if action != self.config.get('queue_power_action', 'shutdown'):
             return
         try:
             self.save_preferences()
@@ -1910,19 +2077,34 @@ class MainWindow(QMainWindow):
             self.append_log(f'[队列完成动作] {error}\n')
 
     def save_settings_clicked(self):
+        previous_defaults, previous_config = self.defaults, dict(self.config)
+        previous_solver_defaults = self.solver_defaults
         try:
-            self.defaults = self.read_defaults()
-            self.config.update(reuse_failed_projects=self.reuse_failed_projects.isChecked(),
-                               check_updates_on_startup=self.update_panel.automatic.isChecked(),
-                               auto_poweroff_after_queue=self.auto_poweroff.isChecked(),
-                               queue_power_action=self.power_action.currentData() or 'shutdown',
-                               theme_mode=self.theme_choice.currentData() or 'auto')
+            if (self.ui_background_enabled_control.isChecked() and
+                    (not self._saved_settings.get('ui_background_enabled') or
+                     self.ui_background_path_control.text().strip() != self._saved_settings.get('ui_background_path'))):
+                self.update_ui_background()
+                if self.backdrop._pixmap.isNull():
+                    raise ValueError(self.backdrop.load_error or '背景图片无法读取。')
+            solver_defaults = self.read_solver_defaults()
+            self.defaults = self.read_defaults(solver_defaults)
+            self.solver_defaults = solver_defaults
+            self.config.update(self.settings_values(),
+                               auto_poweroff_after_queue=self.auto_poweroff.isChecked())
             self.save_preferences()
             self.tasks.reuse_failed_projects = self.reuse_failed_projects.isChecked()
+            self._saved_settings = self.settings_values()
             self.settings_dirty = False
-            self.settings_note.setText('设置已保存。路径、处理显卡与运行环境偏好将用于后续新建的任务。'); self.refresh_projects()
+            self.settings_save_button.setEnabled(False); self.settings_revert_button.setEnabled(False)
+            self.update_queue_poweroff_label()
+            self.sync_queue_notification_icon()
+            self.refresh_projects()
+            self.check_vggt_assets()
             return True
-        except (OSError, ValueError) as error: self.show_error(error)
+        except (OSError, ValueError) as error:
+            self.defaults, self.config = previous_defaults, previous_config
+            self.solver_defaults = previous_solver_defaults
+            self.show_error(error)
         return False
 
     def persist_tasks(self):
@@ -1951,6 +2133,7 @@ class MainWindow(QMainWindow):
             self.update_panel.status.setText('正在取消下载，完成后关闭软件…')
             QTimer.singleShot(250, self.close)
             event.ignore(); return
+        self.mark_settings_dirty()
         if self.settings_dirty:
             choice = self.prompt_unsaved_settings('设置页面有未保存的改动，要保存后退出吗？')
             if choice == QMessageBox.StandardButton.Cancel:
@@ -1993,6 +2176,9 @@ def main():
 
 
 def configure_application(app):
+    install_input_wheel_guard(app)
+    install_chinese_translation(app)
+    app._seedom_style_key = None
     app.setApplicationName(APP_NAME); app.setApplicationVersion(APP_VERSION)
     app.setWindowIcon(QIcon(str(ROOT / 'LOGO.ico')))
     # The offscreen test platform has no OS font discovery on Windows.

@@ -11,13 +11,25 @@ import numpy as np
 from json_store import atomic_write_json
 from vggt_geometry import (ModelWriter, load_images, depth_grid, fit_camera_similarity,
                            transform_camera, boundary_correction,
-                           blend_boundary_correction, rotation_power)
+                           blend_boundary_correction, rotation_power,
+                           original_intrinsics, fuse_context_intrinsics,
+                           rewrite_model_intrinsics)
 from workload import image_sort_key, IMAGE_EXTENSIONS
 
 
 def progress(phase, text, current=None, total=None):
     print('[SEEDOM_VGGT] ' + json.dumps(dict(phase=phase, text=text, current=current,
                                             total=total), ensure_ascii=False), flush=True)
+
+
+def focal_step_metrics(values):
+    differences = np.abs(np.diff(np.asarray(values, np.float64)))
+    if not len(differences):
+        return dict(median_px=0., p90_px=0., p99_px=0., max_px=0.)
+    return dict(median_px=float(np.median(differences)),
+                p90_px=float(np.quantile(differences, .9)),
+                p99_px=float(np.quantile(differences, .99)),
+                max_px=float(np.max(differences)))
 
 
 def infer(model, paths, resolution, device):
@@ -87,6 +99,15 @@ def run(args):
     import torch
     sys.path.insert(0, str(Path(args.source).resolve()))
     from vggt_omega.models import VGGTOmega
+    files = sorted((p for p in Path(args.images).iterdir()
+                    if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS), key=image_sort_key)
+    if not files:
+        raise ValueError('VGGT-Omega 至少需要 1 张可读取的图片。')
+    source_resolution = args.resolution == 0
+    if source_resolution:
+        if len(files) != 1:
+            raise ValueError('原尺寸推理仅用于单张图片任务。')
+        args.window = 1
     device = torch.device(args.device)
     if device.type == 'cuda':
         if not torch.cuda.is_available() or device.index >= torch.cuda.device_count():
@@ -96,20 +117,17 @@ def run(args):
         if free < 5.5 * 2**30:
             raise ValueError('VGGT-Omega 当前可用显存不足 5.5 GiB，请关闭其他显存占用或使用 CPU。')
         # This uses the selected card, never the default GPU 0.
-        if free < 8 * 2**30:
+        if not source_resolution and free < 8 * 2**30:
             args.window = min(args.window, 8)
             args.resolution = min(args.resolution, 384)
         print(f'[VGGT] GPU {device.index}: {torch.cuda.get_device_name(device)}, '
               f'free={free / 2**30:.1f} GiB, total={total_memory / 2**30:.1f} GiB', flush=True)
     else:
         args.window = min(args.window, 8)
-        args.resolution = min(args.resolution, 384)
+        if not source_resolution:
+            args.resolution = min(args.resolution, 384)
         torch.set_num_threads(min(4, torch.get_num_threads()))
         print('[VGGT] 使用 CPU 推理；1B 模型耗时可能较长。', flush=True)
-    files = sorted((p for p in Path(args.images).iterdir()
-                    if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS), key=image_sort_key)
-    if len(files) < 3:
-        raise ValueError('VGGT-Omega 至少需要 3 张图像。')
     progress('omega_load', '加载本地 VGGT-Omega 权重')
     # mmap + meta + assign avoids allocating a second 4.6 GB model in RAM.
     state = torch.load(args.checkpoint, map_location='cpu', weights_only=True, mmap=True)
@@ -123,14 +141,16 @@ def run(args):
     overlap = min(max(2, requested_overlap), args.window - 1)
     print(f'[VGGT] images={len(files)}, resolution={args.resolution}, window={args.window}, '
           f'overlap={overlap}', flush=True)
-    print('[VGGT] 多批结果是局部预测加重叠对齐，尚无全局 BA 或回环优化。建议先测试单镜头短片。', flush=True)
+    print('[VGGT] 单图预测只生成相对深度点云与静态相机，不生成运动轨迹。' if len(files) == 1 else
+          '[VGGT] 多批结果是局部预测加重叠对齐，尚无全局 BA 或回环优化。建议先测试单镜头短片。', flush=True)
     preferred_overlap, stable_alignments, alignment_retries = overlap, 0, 0
     anchor = None
     tried_anchors = set()
     start, accepted, batches = 0, 0, 0
     previous = {}
     alignments = []
-    point_limit = max(1, min(2000, 250000 // len(files)))
+    focal_contexts = [[] for _ in files]
+    point_limit = 250000 if source_resolution else max(1, min(2000, 250000 // len(files)))
     with ModelWriter(args.output) as writer:
         while start < len(files):
             capacity = args.window - int(anchor is not None)
@@ -146,6 +166,8 @@ def run(args):
                 gc.collect()
                 if device.type == 'cuda':
                     torch.cuda.empty_cache()
+                if source_resolution:
+                    raise RuntimeError('原尺寸单图推理显存或内存不足，请关闭其他占用或先缩小图片后重试；本次未降低分辨率。') from None
                 if args.window > overlap + 1:
                     args.window = max(overlap + 1, args.window // 2)
                     maximum = args.window - 1 - int(anchor is not None)
@@ -224,6 +246,11 @@ def run(args):
                 print(f'[VGGT] 相机约束重叠对齐：frame={start + 1}, scale={scale:.5f}, '
                       f'error={error:.5f}, rotation={checks["max_rotation_degrees"]:.3f}°, '
                       f'position={checks["max_position_error"]:.5f}', flush=True)
+            batch_length = len(batch_indices)
+            for j, index in enumerate(batch_indices):
+                _, _, source_params = original_intrinsics(intrinsics[j], geometry[j])
+                context_weight = float(min(j + 1, batch_length - j))
+                focal_contexts[index].append((*source_params, context_weight))
             for j, (points, valid, pixels) in enumerate(grids):
                 points = scale * (points @ rotation.T) + translation
                 index = batch_indices[j]
@@ -264,15 +291,42 @@ def run(args):
             # last approved context without rewriting any exported points.
             previous = {k: v for k, v in previous.items() if k >= end - args.window or k == anchor}
         progress('omega_write', '保存相机、彩色点云与导出模型')
+    fused_intrinsics, context_spreads, focal_adjustments = [], [], []
+    first_context_focals = []
+    for frame_candidates in focal_contexts:
+        candidate_array = np.asarray(frame_candidates, np.float64)
+        fused = fuse_context_intrinsics(candidate_array)
+        fused_intrinsics.append(fused)
+        first_context_focals.append(float(candidate_array[0, 0]))
+        focal_adjustments.append(float(fused[0] - candidate_array[0, 0]))
+        if len(candidate_array) > 1:
+            context_spreads.extend((np.ptp(candidate_array[:, 0]) / max(fused[0], 1e-8),
+                                    np.ptp(candidate_array[:, 1]) / max(fused[1], 1e-8)))
+    rewrite_model_intrinsics(args.output, fused_intrinsics)
+    focal_consensus = dict(
+        method='overlapping VGGT context weighted robust consensus; no temporal smoothing',
+        frames=len(focal_contexts),
+        frames_with_multiple_contexts=sum(len(values) > 1 for values in focal_contexts),
+        total_context_predictions=sum(map(len, focal_contexts)),
+        median_contexts_per_frame=float(np.median([len(values) for values in focal_contexts])),
+        median_overlap_focal_spread_percent=(float(np.median(context_spreads) * 100) if context_spreads else 0.),
+        p90_overlap_focal_spread_percent=(float(np.quantile(context_spreads, .9) * 100) if context_spreads else 0.),
+        median_focal_adjustment_px=float(np.median(np.abs(focal_adjustments))),
+        p90_focal_adjustment_px=float(np.quantile(np.abs(focal_adjustments), .9)),
+        max_focal_adjustment_px=float(max(map(abs, focal_adjustments), default=0.)),
+        first_context_focal_step= focal_step_metrics(first_context_focals),
+        fused_focal_step=focal_step_metrics([values[0] for values in fused_intrinsics]))
     metrics = dict(registered_images=writer.images, points=writer.points,
                    observations=writer.points, predicted_depth=True)
     if writer.points < 10:
         raise ValueError('VGGT 有效深度点不足，无法生成可用模型。')
     atomic_write_json(Path(args.output) / 'vggt-report.json', dict(
         metrics=metrics, device=str(device), window=args.window, resolution=args.resolution,
+        resolution_mode='source' if source_resolution else 'profile',
         batches=batches, overlap=overlap, requested_overlap=requested_overlap,
         alignments=alignments, alignment_method='camera-anchored-depth-scale',
         alignment_retries=alignment_retries, adaptive_overlap=True,
+        focal_context_consensus=focal_consensus,
         boundary_transition_frames=8,
         registration_context='rolling-depth-proxy-fixed-exported-poses',
         peak_gpu_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else None,
@@ -288,7 +342,8 @@ def main():
     for name in ('source', 'checkpoint', 'images', 'output'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--device', default='cuda:0')
-    parser.add_argument('--resolution', type=int, choices=(256, 384, 512), default=512)
+    parser.add_argument('--resolution', type=int, choices=(0, 256, 384, 512), default=512,
+                        help='0 = source-size single image; otherwise model inference profile')
     parser.add_argument('--window', type=int, choices=range(5, 25), default=12)
     parser.add_argument('--overlap', type=int, choices=range(2, 24), default=4)
     parser.add_argument('--color', type=int, choices=(0, 1), default=1)

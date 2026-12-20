@@ -20,7 +20,7 @@ from paths import (ROOT, APP, PYTHON, OUTPUTS, BINARY_DIRS,
                    DEV_LEGACY_COLMAP, RUNTIME_LEGACY_COLMAP,
                    use_dev_cuda_colmap, runtime_environment, python_runtime_path)
 from hardware import get_hardware, describe_hardware, settings_signature
-from workload import source_signature, video_scene, describe_workload, image_sort_key, video_info
+from workload import source_signature, video_scene, describe_workload, image_sort_key, video_info, image_info
 from native_paths import NativePaths
 from project_layout import create_project, cache_directory, result_report, safe_name
 from json_store import atomic_write_json
@@ -95,8 +95,12 @@ class Options:
             self.initial_focal_length = 0.0
         if self.backend not in ('colmap', 'glomap', 'vggt-omega') or self.camera_mode not in ('radial', 'pinhole', 'calibrated'):
             raise ValueError('未知求解器或相机模式')
-        if self.input_type not in ('video', 'image_sequence'):
+        if self.input_type not in ('video', 'image_sequence', 'image'):
             raise ValueError('未知输入类型')
+        if self.input_type == 'image' and self.backend != 'vggt-omega':
+            raise ValueError('单张图片仅支持 VGGT-Omega；GLOMAP 需要多张图片或视频。')
+        if self.input_type == 'image':
+            self.fps = 0
         if self.input_type == 'image_sequence' and self.export_sequence:
             raise ValueError('图像序列输入不需要再次导出序列帧。')
         if self.rotation_only:
@@ -561,8 +565,9 @@ class Pipeline:
         images = sorted((path for path in sequence.iterdir()
                          if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS),
                         key=image_sort_key)
-        if len(images) < 3:
-            raise ValueError(f'图像序列至少需要 3 张图片，当前只有 {len(images)} 张。')
+        minimum_frames = 1 if self.options.backend == 'vggt-omega' else 3
+        if len(images) < minimum_frames:
+            raise ValueError(f'图像序列至少需要 {minimum_frames} 张图片，当前只有 {len(images)} 张。')
         signature = source_signature(sequence, self.options)
         scene = self.new_project(sequence, signature)
         cache = cache_directory(scene)
@@ -572,6 +577,26 @@ class Pipeline:
         manifest.write_text(json.dumps(signature, ensure_ascii=False, indent=2), encoding='utf-8')
         self.emit('stage', index=1, total=5, text=f'使用图像序列（{len(images)} 张）')
         self.emit('log', text=f'[图像序列] 直接使用 {sequence}，跳过视频拆分。\n')
+        return scene
+
+    def prepare_image(self, source):
+        """Stage only the selected still; never process its sibling images."""
+        source = Path(source).resolve()
+        image_info(source)
+        signature = source_signature(source, self.options)
+        scene = self.new_project(source, signature)
+        cache = cache_directory(scene)
+        manifest = cache / 'source.json'
+        if manifest.exists() and json.loads(manifest.read_text(encoding='utf-8')) != signature:
+            raise RuntimeError(f'输入设置与已有场景不一致：{scene}')
+        atomic_write_json(manifest, signature)
+        images = cache / 'images'
+        images.mkdir(exist_ok=True)
+        self.check_cancel()
+        shutil.copy2(source, images / source.name)
+        self.check_cancel()
+        self.emit('stage', index=1, total=5, text='读取单张图片')
+        self.emit('log', text='[单张图片] 预测可见区域深度与静态相机，不生成运动轨迹；跳过视频拆分。\n')
         return scene
 
     def _solve_native(self, images, cache, existing_scene):
@@ -816,7 +841,7 @@ class Pipeline:
         self.command(worker_args(self.options, images, model), '04-vggt-omega')
         report = json.loads((model / 'vggt-report.json').read_text(encoding='utf-8'))
         metrics = report['metrics']
-        if not model_complete(model) or metrics['registered_images'] < 3 or metrics['points'] < 10:
+        if not model_complete(model) or metrics['registered_images'] < 1 or metrics['points'] < 10:
             raise RuntimeError('VGGT-Omega 未生成有效相机与点云。')
         self.progress.begin('analyze', '已检查相机、深度采样点与模型文件')
         device = 'cuda' if self.cuda_enabled else 'cpu'
@@ -881,6 +906,9 @@ class Pipeline:
             if o.input_type == 'image_sequence':
                 scene = self.prepare_image_sequence(source)
                 images = Path(source).resolve()
+            elif o.input_type == 'image':
+                scene = self.prepare_image(source)
+                images = None
             else:
                 scene = self.prepare_video(source)
                 images = None
@@ -920,6 +948,7 @@ class Pipeline:
         summary['focal_mode'] = ('vggt_predicted_per_frame' if o.backend == 'vggt-omega' else 'glomap_segmented_focal' if o.smart_lens
                                  else ('colmap_global_fixed' if o.backend == 'colmap' else 'glomap_view_graph'))
         summary['optimization_policy'] = (
+            'VGGT-Omega single-image depth prediction (experimental)' if o.input_type == 'image' else
             'VGGT-Omega feedforward + overlapping-window Sim3 (experimental)' if o.backend == 'vggt-omega' else
             'standalone GLOMAP segmented focal (experimental)' if o.smart_lens else
             ('native COLMAP Global Mapper' if o.backend == 'colmap' else 'standalone GLOMAP complete pipeline'))
@@ -929,6 +958,8 @@ class Pipeline:
         summary['source_settings'] = json.loads(manifest.read_text(encoding='utf-8')) if manifest.is_file() else {}
         summary['input_type'] = o.input_type
         summary['sampling_fps'] = o.fps
+        # Preserve playback timing after disposable frames and caches are removed.
+        summary['project_fps'] = o.fps or (workload or {}).get('fps', 0)
         summary['cache_policy'] = 'discard_after_exports_v1'
         atomic_write_json(result_report(summary), summary)
         if not getattr(self, 'defer_cache_cleanup', False):

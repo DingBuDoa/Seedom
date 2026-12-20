@@ -71,11 +71,11 @@ def prepare_sequence(pipeline, result, settings):
             source = cached
             cached_input = True
         else:
-            raise FileNotFoundError('生成 Blender 背景序列需要原素材。请恢复原视频/图像序列，或关闭序列帧和背景。')
+            raise FileNotFoundError('生成 Blender 背景素材需要原素材。请恢复原图片、视频或图像序列，或关闭序列帧和背景。')
     if not cached_input and metadata.get('size') is not None and source.is_file():
         stat = source.stat()
         if stat.st_size != metadata['size'] or stat.st_mtime_ns != metadata.get('mtime_ns', stat.st_mtime_ns):
-            raise ValueError('原视频已更改，无法保证背景与相机轨迹同步，请恢复解算时的原素材。')
+            raise ValueError('原素材已更改，无法保证背景与相机数据一致，请恢复解算时的原素材。')
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.parent / ('.staging-' + uuid.uuid4().hex)
     staging.mkdir()
@@ -98,10 +98,17 @@ def prepare_sequence(pipeline, result, settings):
             args += ['-f', 'concat', '-safe', '0', '-i', listing]
         else:
             args += ['-i', source]
+            if input_type == 'image':
+                names = [source.name]
         args += ['-map', '0:v:0', '-an']
         filters = []
+        if source.is_dir():
+            # Still files in a concat list can have missing/duplicate timestamps.
+            # Assign one distinct timestamp per image so JPEG encoding preserves
+            # all frames. Blender's playback rate is configured independently.
+            filters.append('setpts=N/(25*TB)')
         fps = metadata.get('fps', result.get('sampling_fps', 0))
-        if not source.is_dir() and fps:
+        if input_type != 'image' and not source.is_dir() and fps:
             filters.append(f'fps={float(fps):g}')
         scaling = resize_filter(size)
         if scaling:
@@ -110,6 +117,8 @@ def prepare_sequence(pipeline, result, settings):
             args += ['-vf', ','.join(filters)]
         if source.is_dir():
             args += ['-fps_mode', 'passthrough']
+        elif input_type == 'image':
+            args += ['-frames:v', '1']
         if fmt == 'jpg':
             args += ['-q:v', '2']
         elif fmt == 'png':

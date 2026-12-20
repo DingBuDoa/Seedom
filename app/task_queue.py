@@ -108,7 +108,20 @@ class TaskQueue:
     def end_edit(self, updates=None):
         with self.condition:
             if updates is not None and self.editing in self.jobs:
-                self.jobs[self.editing].update(updates)
+                job = self.jobs[self.editing]
+                updates = dict(updates)
+                old_path = Path(job['path']).resolve()
+                new_path = Path(updates.get('path', job['path'])).resolve()
+                input_changed = updates.get('options', job['options']).get('input_type', 'video') != job['options'].get('input_type', 'video')
+                if new_path != old_path or input_changed:
+                    if job.get('scene'):
+                        raise ValueError('已有工程任务不能替换源目录，请新建任务。')
+                    # Keep files belonging to the old source on disk, but never
+                    # pass its project/cache/result into a different input.
+                    for key in ('project_dir', 'scene_path', 'result', 'solver_warnings', 'export_error'):
+                        job.pop(key, None)
+                    updates.update(path=str(new_path), progress=0, stage='', error='')
+                job.update(updates)
             self.editing = None
             self.condition.notify_all()
 

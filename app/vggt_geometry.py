@@ -8,6 +8,11 @@ from PIL import Image
 
 def image_geometry(width, height, resolution):
     """Match upstream max_size preprocessing, retaining the crop transform."""
+    if resolution == 0:
+        # A still uses its full field of view and source dimensions, adjusted
+        # only to the model's patch grid. No longest-side cap or aspect crop.
+        target = (max(16, round(width / 16) * 16), max(16, round(height / 16) * 16))
+        return (0, 0, width, height), target
     crop_w, crop_h = width, height
     if height / width < .5:
         crop_w = min(width, max(1, round(height / .5)))
@@ -50,6 +55,78 @@ def original_intrinsics(intrinsics, geometry):
     if not np.isfinite(values).all() or min(fx, fy) <= 0:
         raise ValueError('VGGT 预测了无效焦距，请检查输入素材。')
     return width, height, values
+
+
+def fuse_context_intrinsics(candidates):
+    """Fuse per-frame intrinsics predicted in overlapping VGGT windows.
+
+    Each candidate is ``(fx, fy, cx, cy, context_weight)`` in source pixels.
+    Focal lengths are combined in log space so averaging is proportional to
+    scale; principal point coordinates use a robust weighted average. This
+    combines repeated predictions of the same frame without smoothing across
+    time, preserving real zoom changes.
+    """
+    candidates = np.asarray(candidates, np.float64)
+    if candidates.ndim != 2 or candidates.shape[1] != 5 or not len(candidates):
+        raise ValueError('VGGT 焦距上下文预测格式无效。')
+    values, weights = candidates[:, :4], candidates[:, 4]
+    if not np.isfinite(values).all() or not np.isfinite(weights).all() or np.any(weights <= 0):
+        raise ValueError('VGGT 焦距上下文预测包含无效值。')
+    fused = np.empty(4, np.float64)
+    for axis in range(4):
+        samples = np.log(values[:, axis]) if axis < 2 else values[:, axis]
+        if len(samples) > 2:
+            order = np.argsort(samples, kind='stable')
+            ordered, ordered_weights = samples[order], weights[order]
+            center = ordered[np.searchsorted(np.cumsum(ordered_weights),
+                                             ordered_weights.sum() / 2., side='left')]
+            deviations = np.abs(samples - center)
+            dev_order = np.argsort(deviations, kind='stable')
+            mad = deviations[dev_order[np.searchsorted(np.cumsum(weights[dev_order]),
+                                                        weights.sum() / 2., side='left')]]
+            cutoff = max(1e-4 if axis < 2 else .25, 3 * 1.4826 * mad)
+            keep = deviations <= cutoff
+            samples, weights_for_axis = samples[keep], weights[keep]
+        else:
+            weights_for_axis = weights
+        fused[axis] = np.average(samples, weights=weights_for_axis)
+    fused[:2] = np.exp(fused[:2])
+    return fused
+
+
+def rewrite_model_intrinsics(model_dir, fused_intrinsics):
+    """Write fused per-frame PINHOLE values to a VGGT COLMAP model."""
+    model_dir = Path(model_dir)
+    if len(fused_intrinsics) == 0:
+        return
+    cameras_path = model_dir / 'cameras.txt'
+    lines = []
+    with cameras_path.open(encoding='utf-8') as stream:
+        for line in stream:
+            if not line.strip() or line.startswith('#'):
+                lines.append(line)
+                continue
+            fields = line.split()
+            camera_id = int(fields[0])
+            if fields[1] != 'PINHOLE' or not 1 <= camera_id <= len(fused_intrinsics):
+                raise ValueError(f'VGGT 相机内参无法对应到帧：{line.strip()}')
+            fields[4:8] = [format(float(value), '.12g') for value in fused_intrinsics[camera_id - 1]]
+            lines.append(' '.join(fields) + '\n')
+    cameras_path.write_text(''.join(lines), encoding='utf-8')
+
+    binary_path = model_dir / 'cameras.bin'
+    source = binary_path.read_bytes()
+    count = struct.unpack_from('<Q', source, 0)[0]
+    output = bytearray(struct.pack('<Q', count))
+    offset = 8
+    for _ in range(count):
+        camera_id, model_id, width, height, *_ = struct.unpack_from('<iiQQ4d', source, offset)
+        if model_id != 1 or not 1 <= camera_id <= len(fused_intrinsics):
+            raise ValueError(f'VGGT 二进制相机内参无法对应到帧：{camera_id}')
+        output.extend(struct.pack('<iiQQ4d', camera_id, model_id, width, height,
+                                  *fused_intrinsics[camera_id - 1]))
+        offset += struct.calcsize('<iiQQ4d')
+    binary_path.write_bytes(output)
 
 
 def depth_grid(depth, confidence, intrinsics, extrinsic, step=8):

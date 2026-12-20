@@ -29,8 +29,8 @@ from project_layout import create_project, safe_name, blend_filename
 from qt_app import DetailValueLabel, MainWindow, configure_application
 from qt_dialogs import TaskDialog, BlenderDialog
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QGroupBox, QPushButton, QScrollArea, QWidget, QMessageBox
-from PySide6.QtGui import QColor
-from PySide6.QtCore import QTimer, Qt, QPoint
+from PySide6.QtGui import QColor, QWheelEvent
+from PySide6.QtCore import QTimer, Qt, QPoint, QPointF
 from PySide6.QtTest import QTest
 
 
@@ -211,9 +211,29 @@ class QueueTests(unittest.TestCase):
         wait_until(lambda: tasks.jobs[first]['state'] == '完成')
         self.assertEqual(len(calls), 1)
         options = dict(tasks.jobs[second]['options'], fps=12)
-        tasks.end_edit({'options': options})
+        tasks.end_edit({'options': options, 'path': str(ROOT / 'tests/artifacts/replaced.mp4')})
         wait_until(lambda: not tasks.running)
         self.assertEqual([fps for _, fps in calls], [10, 12])
+        self.assertEqual(Path(calls[1][0]).name, 'replaced.mp4')
+
+    def test_replacing_input_detaches_old_cache_without_deleting_files(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'tests/artifacts') as directory:
+            cache = Path(directory) / 'previous-cache'; cache.mkdir()
+            marker = cache / 'keep.txt'; marker.write_text('previous result')
+            tasks = TaskQueue(lambda event: None)
+            iid = tasks.add('before.mp4', Options(), '更换素材')
+            tasks.jobs[iid].update(project_dir=str(cache), scene_path=str(cache),
+                                   result={'model': str(cache)}, progress=3, stage='old stage',
+                                   error='old error', solver_warnings=[{}], export_error='old export error')
+            tasks.begin_edit(iid)
+            tasks.end_edit({'path': 'after.mp4'})
+            job = tasks.jobs[iid]
+            self.assertEqual(Path(job['path']).name, 'after.mp4')
+            self.assertEqual(job['state'], '等待')
+            self.assertEqual(job['progress'], 0)
+            for key in ('project_dir', 'scene_path', 'result', 'solver_warnings', 'export_error'):
+                self.assertNotIn(key, job)
+            self.assertTrue(marker.is_file())
 
     def test_cancel_waiting_queue_and_recover_pending(self):
         entered = threading.Event(); release = threading.Event()
@@ -300,7 +320,8 @@ class DesktopTests(unittest.TestCase):
         window.tasks.jobs[iid].update(state='完成', result=result)
         window.rebuild_rows(); window.table.selectRow(0); self.app.processEvents()
         settings = dict(path='unused-blender.exe', version='Blender 5.2', fps=24, as_mesh=True,
-                        draw_points=True, suppress_warnings=True, background_images=False, point_radius=.005)
+                        draw_points=True, suppress_warnings=True, background_images=False, point_radius=.005,
+                        export_sequence=False)
         ticks = []; timer = QTimer(); timer.setInterval(10); timer.timeout.connect(lambda: ticks.append(time.monotonic()))
 
         def real_child(pipeline, args, label):
@@ -429,7 +450,7 @@ class DesktopTests(unittest.TestCase):
     def test_search_toolbar_and_settings_alignment(self):
         window = self.window
         window.search.setText('11'); self.app.processEvents()
-        for control in (window.sort_box, window.refresh_button, window.filters.button(0).parentWidget()):
+        for control in (window.refresh_button, window.filters.button(0).parentWidget()):
             self.assertEqual(control.height(), window.search.height())
             self.assertEqual(control.mapTo(window, control.rect().center()).y(),
                              window.search.mapTo(window, window.search.rect().center()).y())
@@ -437,8 +458,19 @@ class DesktopTests(unittest.TestCase):
         window.nav_group.button(1).click(); self.app.processEvents()
         self.assertIn('output_root', window.default_controls)
         self.assertIn('gpu_index', window.default_controls)
-        settings_groups = [group.title() for group in window.pages.widget(1).findChildren(QGroupBox)]
-        self.assertEqual(settings_groups, ['路径与环境', '求解默认项', '软件更新', '界面主题', 'Blender 版本'])
+        settings_groups = {group.title() for group in window.pages.widget(1).findChildren(QGroupBox)}
+        self.assertEqual(settings_groups, {'路径与环境', 'VGGT-Omega 模型', 'GLOMAP 默认解算项', '软件更新', '界面主题', '窗口背景', 'Blender 版本'})
+        self.assertEqual([window.settings_tabs.tabText(i) for i in range(window.settings_tabs.count())],
+                         ['常规', '解算', '外观', '更新'])
+        self.assertEqual({group.title() for group in window.settings_tabs.widget(0).findChildren(QGroupBox)},
+                         {'路径与环境', 'Blender 版本'})
+        self.assertEqual({group.title() for group in window.settings_tabs.widget(1).findChildren(QGroupBox)},
+                         {'VGGT-Omega 模型', 'GLOMAP 默认解算项'})
+        self.assertEqual([window.solver_settings_tabs.tabText(i) for i in range(2)], ['VGGT-Omega', 'GLOMAP'])
+        self.assertEqual({group.title() for group in window.settings_tabs.widget(2).findChildren(QGroupBox)},
+                         {'界面主题', '窗口背景'})
+        self.assertEqual({group.title() for group in window.settings_tabs.widget(3).findChildren(QGroupBox)},
+                         {'软件更新'})
         self.assertFalse(any('保留策略' in child.text() or '清理过期' in child.text()
                              for child in window.pages.widget(1).findChildren(QLabel)))
         self.assertTrue(window.blender_add_button.text().startswith('添加 Blender 安装目录'))
@@ -463,6 +495,160 @@ class DesktopTests(unittest.TestCase):
             window.nav_group.button(0).click(); self.app.processEvents()
         self.assertEqual(window.pages.currentIndex(), 0)
         self.assertFalse(window.settings_dirty)
+
+    def test_vggt_settings_detect_missing_model_save_directory_and_restore(self):
+        window = self.window
+        root = Path(self.temp.name)
+        source = root / 'source/vggt_omega/models/vggt_omega.py'
+        source.parent.mkdir(parents=True); source.write_text('# source fixture')
+        (root / 'vggt-runtime.json').write_text(json.dumps({'source': str(root / 'source')}))
+        model_directory = root / 'models'; model_directory.mkdir()
+        with patch('vggt_runtime.CHECKPOINT_BYTES', 4):
+            window.vggt_model_directory.setText(str(model_directory))
+            wait_until(lambda: window.vggt_check_button.isEnabled(), app=self.app)
+            self.assertIn('未就绪', window.vggt_model_status.text())
+            self.assertIn('模型文件不存在', window.vggt_model_details.text())
+            with patch('vggt_runtime.locate_assets', side_effect=FileNotFoundError('missing model')) as preflight:
+                self.assertTrue(window.save_settings_clicked())
+                preflight.assert_not_called()
+            saved = json.loads(window.settings_path.read_text(encoding='utf-8'))
+            self.assertEqual(saved['vggt_model_directory'], str(model_directory))
+            (model_directory / 'vggt_omega_1b_512.pt').write_bytes(b'1234')
+            window.check_vggt_assets()
+            wait_until(lambda: window.vggt_check_button.isEnabled(), app=self.app)
+            self.assertIn('已就绪', window.vggt_model_status.text())
+            self.assertFalse(window.settings_dirty)
+            window.vggt_model_directory.setText(str(root / 'another folder'))
+            self.assertTrue(window.settings_dirty)
+            window.restore_settings_controls()
+            wait_until(lambda: window.vggt_check_button.isEnabled(), app=self.app)
+            self.assertEqual(window.vggt_model_directory.text(), str(model_directory))
+            self.assertIn('已就绪', window.vggt_model_status.text())
+            self.assertFalse(window.settings_dirty)
+
+    def test_theme_cards_sync_with_saved_theme_mode(self):
+        window = self.window
+        window.nav_group.button(1).click(); self.app.processEvents()
+        window.settings_tabs.setCurrentIndex(2); self.app.processEvents()
+        window.theme_card_dark.click(); self.app.processEvents()
+        self.assertEqual(window.theme_choice.currentData(), 'dark')
+        self.assertTrue(window.theme_card_dark.isChecked())
+        self.assertTrue(window.settings_dirty)
+        self.assertTrue(window.save_settings_clicked())
+        saved = json.loads(window.settings_path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['theme_mode'], 'dark')
+        window.theme_card_light.click(); self.assertEqual(window.theme_choice.currentData(), 'light')
+        window.restore_settings_controls()
+        self.assertEqual(window.theme_choice.currentData(), 'dark')
+        self.assertTrue(window.theme_card_dark.isChecked())
+
+    def test_settings_compare_values_and_prompt_on_changed_tab_only(self):
+        window = self.window
+        window.nav_group.button(1).click(); self.app.processEvents()
+        with patch.object(window, 'prompt_unsaved_settings') as prompt:
+            window.settings_tabs.setCurrentIndex(2)
+            window._select_theme_card(window.theme_choice.currentData())
+            window.settings_tabs.setCurrentIndex(0)
+            original = window.settings_overlap.value()
+            window.settings_overlap.setValue(original + 1)
+            self.assertTrue(window.settings_dirty)
+            window.settings_overlap.setValue(original)
+            self.assertFalse(window.settings_dirty)
+            window.settings_tabs.setCurrentIndex(1)
+            prompt.assert_not_called()
+        window.settings_overlap.setValue(original + 1)
+        with patch.object(window, 'prompt_unsaved_settings', return_value=QMessageBox.StandardButton.Cancel) as prompt:
+            window.settings_tabs.setCurrentIndex(3)
+            prompt.assert_called_once()
+            self.assertEqual(window.settings_tabs.currentIndex(), 1)
+        with patch.object(window, 'prompt_unsaved_settings', return_value=QMessageBox.StandardButton.Discard):
+            window.settings_tabs.setCurrentIndex(3)
+        self.assertEqual(window.settings_overlap.value(), original)
+        self.assertFalse(window.settings_dirty)
+        window.settings_overlap.setValue(original + 2)
+        with patch.object(window, 'prompt_unsaved_settings', return_value=QMessageBox.StandardButton.Save):
+            window.settings_tabs.setCurrentIndex(0)
+        self.assertEqual(window.solver_defaults['glomap']['overlap'], original + 2)
+        self.assertEqual(window.defaults.overlap, original)
+        self.assertFalse(window.settings_dirty)
+
+    def test_background_save_does_not_commit_unsaved_settings(self):
+        window = self.window
+        window.save_settings_clicked()
+        saved = json.loads(window.settings_path.read_text(encoding='utf-8'))
+        window.ui_background_blur_control.setValue(saved['ui_background_blur'] + 1)
+        window.power_action.setCurrentIndex(1)
+        window.save_preferences()  # e.g. an asynchronous Blender scan
+        current = json.loads(window.settings_path.read_text(encoding='utf-8'))
+        self.assertEqual(current['ui_background_blur'], saved['ui_background_blur'])
+        self.assertEqual(current['queue_power_action'], saved['queue_power_action'])
+        window.restore_settings_controls()
+        self.assertFalse(window.settings_dirty)
+
+    def test_wheel_does_not_edit_fields_and_blender_radius_steps(self):
+        window = self.window
+        window.nav_group.button(1).click(); self.app.processEvents()
+        record = dict(path='C:/Blender/blender.exe', version='Blender 5.2')
+        dialog = BlenderDialog(window, dict(_blender_record=record))
+        dialog.show(); self.app.processEvents()
+        dialog.radius.setValue(.01)
+        dialog.radius.stepUp(); self.assertAlmostEqual(dialog.radius.value(), .015)
+        dialog.radius.stepDown(); self.assertAlmostEqual(dialog.radius.value(), .01)
+        for field in (dialog.radius, dialog.radius.lineEdit(), dialog.fps, window.settings_overlap, window.power_action):
+            value = field.value() if hasattr(field, 'value') else field.text() if hasattr(field, 'text') else field.currentData()
+            for delta in (-120, 120):
+                field.setFocus()
+                event = QWheelEvent(QPointF(5, 5), QPointF(field.mapToGlobal(QPoint(5, 5))),
+                                    QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton,
+                                    Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+                self.app.sendEvent(field, event)
+            after = field.value() if hasattr(field, 'value') else field.text() if hasattr(field, 'text') else field.currentData()
+            self.assertEqual(after, value)
+        dialog.resize(600, 400); self.app.processEvents()
+        scroll = dialog.findChild(QScrollArea).verticalScrollBar()
+        scroll.setValue(0)
+        event = QWheelEvent(QPointF(5, 5), QPointF(dialog.radius.mapToGlobal(QPoint(5, 5))),
+                            QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        self.app.sendEvent(dialog.radius, event)
+        self.assertGreater(scroll.value(), 0)
+        self.assertAlmostEqual(dialog.radius.value(), .01)
+        self.assertTrue(dialog.fps_follow_project.isChecked())
+        self.assertFalse(dialog.fps.isEnabled())
+        dialog.accept_settings()
+        self.assertEqual(dialog.result_data['fps_mode'], 'project')
+        dialog.fps_follow_project.setChecked(False)
+        dialog.fps.setValue(23.976); dialog.accept_settings()
+        self.assertEqual(dialog.result_data['fps_mode'], 'custom')
+        self.assertEqual(dialog.result_data['fps'], 23.976)
+        dialog.hide(); dialog.deleteLater()
+
+    def test_custom_background_settings_persist_and_update_layer(self):
+        window = self.window
+        window.nav_group.button(1).click(); self.app.processEvents()
+        window.settings_tabs.setCurrentIndex(2); self.app.processEvents()
+        window.ui_background_path_control.setText(str(ROOT / 'LOGO.ico'))
+        window.ui_background_enabled_control.setChecked(True)
+        window.ui_background_blur_control.setValue(8)
+        window.ui_background_visibility_control.setValue(30)
+        window.ui_background_mode_control.setCurrentIndex(window.ui_background_mode_control.findData('fit'))
+        window._background_setting_changed()
+        self.assertTrue(window.backdrop.isVisible())
+        self.assertFalse(window.backdrop._pixmap.isNull())
+        self.assertEqual(window.backdrop.blur_effect.blurRadius(), 8)
+        self.assertTrue(window.save_settings_clicked())
+        saved = json.loads(window.settings_path.read_text(encoding='utf-8'))
+        self.assertTrue(saved['ui_background_enabled'])
+        self.assertEqual(saved['ui_background_blur'], 8)
+        self.assertEqual(saved['ui_background_visibility'], 30)
+        self.assertEqual(saved['ui_background_mode'], 'fit')
+        reloaded = MainWindow(config_dir=self.temp.name, background=False)
+        reloaded.show(); self.app.processEvents()
+        self.assertTrue(reloaded.backdrop.isVisible())
+        self.assertFalse(reloaded.backdrop._pixmap.isNull())
+        self.assertEqual(reloaded.backdrop._scale_mode, 'fit')
+        self.assertIn('QMainWindow#mainWindow QWidget#workspace { background: rgba(', self.app.styleSheet())
+        reloaded.poller.stop(); reloaded.close(); reloaded.deleteLater(); self.app.processEvents()
 
     def test_gpu_selection_is_detected_saved_and_used_for_new_tasks(self):
         window = self.window
@@ -552,6 +738,30 @@ class DesktopTests(unittest.TestCase):
         self.assertIn(str(executable), saved['blender_paths'])
         self.assertEqual(saved['blender_path'], str(executable))
 
+    def test_pending_task_can_replace_video_and_persist_the_new_path(self):
+        window = self.window
+        new_video = Path(self.temp.name) / 'replacement.mp4'
+        shutil.copyfile(self.video, new_video)
+        iid = window.tasks.add(self.video, Options(), '待执行任务')
+        window.rebuild_rows(); window.table.selectRow(0); self.app.processEvents()
+        def replace_video(dialog):
+            dialog.show(); self.app.processEvents()
+            self.assertTrue(dialog.drop_zone.file_button.isEnabled())
+            with patch('qt_dialogs.choose_media_files', return_value=([str(new_video)], False)):
+                dialog.browse()
+            wait_until(lambda: set(dialog.metadata) == {str(new_video)}, app=self.app)
+            with patch.object(Pipeline, 'preflight'):
+                dialog.accept_task()
+            return dialog.result()
+        with patch.object(window, 'ensure_blender_versions'), patch.object(TaskDialog, 'exec', replace_video):
+            window.edit_task()
+        self.assertEqual(window.tasks.jobs[iid]['path'], str(new_video.resolve()))
+        self.assertEqual(window.tasks.jobs[iid]['name'], '待执行任务')
+        restored, warnings = restore_jobs(window.config_dir / 'task-queue.json')
+        self.assertFalse(warnings)
+        self.assertEqual(restored[iid]['path'], str(new_video.resolve()))
+        self.assertEqual(window.windowTitle(), window.windowTitle().split(' · ')[0])
+
     def test_dialog_metadata_validation_and_actual_options(self):
         dialog = TaskDialog(self.window, Options(backend='glomap'), paths=[self.video]); dialog.show()
         wait_until(lambda: bool(dialog.metadata), app=self.app)
@@ -611,6 +821,7 @@ class DesktopTests(unittest.TestCase):
         dialog.background.setChecked(False)
         dialog.warnings.setChecked(False)
         dialog.radius.setValue(.0123)
+        dialog.fps_follow_project.setChecked(False)
         dialog.blender_fps.setValue(24)
         dialog.frame_start_offset.setValue(30)
         with patch.object(Pipeline, 'preflight'):
@@ -618,6 +829,7 @@ class DesktopTests(unittest.TestCase):
         blender = dialog.result_data['blender']
         self.assertEqual(blender['frame_start_offset'], 30)
         self.assertEqual(blender['fps'], 24)
+        self.assertEqual(blender['fps_mode'], 'custom')
         self.assertTrue(blender['as_mesh'])
         self.assertFalse(blender['draw_points'])
         self.assertFalse(blender['background_images'])
@@ -819,6 +1031,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_detail_diagnostic_wraps_without_elision_or_vertical_clipping(self):
         window = self.window
+        window.set_details_expanded(True)
         window.tasks.add(self.video, Options(), '求解提醒换行测试')
         window.rebuild_rows(); window.table.selectRow(0)
         message = ('GLOMAP · 完成 · 重投影误差 2.402 px · 求解提醒：'
@@ -841,6 +1054,7 @@ class DesktopTests(unittest.TestCase):
         window.grab().save(str(self.artifacts / 'detail-diagnostic-wrapped.png'))
 
     def test_unified_history_filters_persistence_and_responsive_ui(self):
+        self.window.set_details_expanded(True)
         records, _ = ProjectLibrary().scan(str(ROOT / 'outputs'))
         self.window.records = {r['id']: r for r in records}
         iid = self.window.tasks.add(self.video, Options(fps=12, image_scale=.5), '回归测试 · ' + '长名称' * 30)
@@ -929,6 +1143,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_detail_header_keeps_status_next_to_short_and_long_names(self):
         window = self.window
+        window.set_details_expanded(True)
         for width in (1020, 1360):
             window.resize(width, 680)
             for name in ('操场', '非常长的任务名称' * 30, '测试'):
@@ -938,7 +1153,7 @@ class DesktopTests(unittest.TestCase):
                 status = window.detail_status.geometry()
                 self.assertGreater(title.width(), 0)
                 self.assertEqual(status.left() - title.right() - 1, 8)
-                self.assertLess(status.right(), window.edit_button.geometry().left())
+                self.assertTrue(window.detail_status.parentWidget().rect().contains(status))
                 self.assertLessEqual(window.detail_title.fontMetrics().horizontalAdvance(window.detail_title.text()),
                                      window.detail_title.contentsRect().width())
         window.grab().save(str(self.artifacts / 'detail-header.png'))
@@ -955,24 +1170,43 @@ class DesktopTests(unittest.TestCase):
                 result={'metrics': {'registered_images': frames, 'points': points},
                         'task_wall_seconds': seconds, 'sequence': sequence})
         window.rebuild_rows(); self.app.processEvents()
-        window.table.selectRow(0); self.app.processEvents()
+        def select_task(iid):
+            for row in range(window.proxy.rowCount()):
+                if window.proxy.index(row, 0).data(Qt.ItemDataRole.UserRole)['id'] == iid:
+                    window.table.selectRow(row); self.app.processEvents(); return
+            self.fail(f'task {iid} is not visible')
+        select_task(first)
         self.assertEqual(window.created_value.text(), '2026-10-24 17:43')
         self.assertIn('776 帧 / 55,133 点', window.duration_value.text())
         self.assertEqual(window.sequence_value.text(), '已导出')
-        window.table.selectRow(1); self.app.processEvents()
+        select_task(second)
         self.assertEqual(window.created_value.text(), '2026-11-07 18:38')
         self.assertIn('120 帧 / 8,021 点', window.duration_value.text())
         self.assertEqual(window.sequence_value.text(), '未输出')
 
-    def test_logs_and_three_navigation_pages(self):
+    def test_task_logs_and_three_navigation_pages(self):
         for index in range(3):
             self.window.nav_group.button(index).click(); self.app.processEvents(); self.assertEqual(self.window.pages.currentIndex(), index)
-        self.window.append_log('一条长日志 ' * 50000)
-        self.assertLessEqual(self.window.log_chars, 131072)
-        self.window.open_logs(); self.app.processEvents(); self.assertTrue(self.window.log_dialog)
-        self.window.log_dialog.close(); self.app.processEvents()
-        # DeferredDelete is processed when the normal event loop runs.
-        QTimer.singleShot(30, self.app.quit); self.app.exec(); self.assertIsNone(self.window.log_widget)
+        self.window.nav_group.button(0).click()
+        from PySide6.QtWidgets import QComboBox, QPlainTextEdit
+        more = next(b for b in self.window.findChildren(QPushButton) if b.toolTip() == '工作区操作')
+        self.assertEqual([action.text() for action in more.menu().actions()],
+                         ['添加已有项目目录…', '打开默认输出目录'])
+        self.assertFalse(self.window.findChildren(QComboBox, 'sortBox'))
+        self.assertNotIn('log_window', self.window.selection_actions)
+        self.assertIn('logs', self.window.selection_actions)
+        project = Path(self.temp.name) / 'project'; (project / 'log').mkdir(parents=True)
+        logfile = project / 'log/task.log'; logfile.write_text('current task only\n', encoding='utf-8')
+        iid = self.window.tasks.add(self.video, Options(), '日志检查')
+        self.window.tasks.jobs[iid].update(project_dir=str(project), scene_path=str(project), state='运行中')
+        self.window.rebuild_rows(); self.window.table.selectRow(0); self.app.processEvents()
+        self.window.open_selected_log_view(); self.app.processEvents()
+        dialog = next(d for d in self.window.findChildren(QDialog) if d.windowTitle() == '任务日志 · 日志检查')
+        preview = dialog.findChild(QPlainTextEdit)
+        wait_until(lambda: 'current task only' in preview.toPlainText(), app=self.app)
+        logfile.write_text('current task updated\n', encoding='utf-8')
+        wait_until(lambda: 'current task updated' in preview.toPlainText(), app=self.app)
+        dialog.close(); self.app.processEvents()
 
     def test_created_sort_output_size_and_real_row_action_click(self):
         first = self.window.tasks.add(self.video, Options(), '较早任务')
@@ -980,14 +1214,13 @@ class DesktopTests(unittest.TestCase):
         self.window.tasks.jobs[first]['created_at'] = '2026-10-23T10:00:00'
         self.window.tasks.jobs[second]['created_at'] = '2026-10-24T10:00:00'
         self.window.rebuild_rows(); self.app.processEvents()
-        self.assertEqual(self.window.sort_box.currentText(), '执行顺序')
-        self.window.sort_box.setCurrentIndex(self.window.sort_box.findText('最新创建'))
-        self.assertEqual(self.window.sort_box.currentText(), '最新创建')
+        self.assertEqual(self.window.table.horizontalHeader().sortIndicatorSection(), 4)
+        self.assertEqual(self.window.table.horizontalHeader().sortIndicatorOrder(), Qt.SortOrder.DescendingOrder)
+        self.window.table.sortByColumn(4, Qt.SortOrder.DescendingOrder)
         self.assertEqual(self.window.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole)['id'], second)
-        self.window.sort_box.setCurrentIndex(self.window.sort_box.findText('最早创建')); self.app.processEvents()
-        self.assertEqual(self.window.sort_box.currentText(), '最早创建')
+        self.window.table.sortByColumn(4, Qt.SortOrder.AscendingOrder); self.app.processEvents()
         self.assertEqual(self.window.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole)['id'], first)
-        self.window.sort_box.setCurrentIndex(self.window.sort_box.findText('最新创建'))
+        self.window.table.sortByColumn(4, Qt.SortOrder.DescendingOrder)
         point = QPoint(6 + 4 * 26 + 13,
                        self.window.sticky_actions.row_rect(0).center().y())
         QTest.mouseClick(self.window.sticky_actions, Qt.MouseButton.LeftButton, pos=point)
@@ -1003,14 +1236,14 @@ class DesktopTests(unittest.TestCase):
         a, b, c = [window.tasks.add(self.video, Options(), name) for name in ('任务 A', '任务 B', '任务 C')]
         window.rebuild_rows(); self.app.processEvents()
         self.assertFalse(window.priority_up.isEnabled()); self.assertFalse(window.priority_down.isEnabled())
-        window.sort_box.setCurrentIndex(window.sort_box.findText('最新创建'))
+        window.table.sortByColumn(4, Qt.SortOrder.DescendingOrder)
         def select(iid):
             index = next(i for i in range(window.proxy.rowCount()) if window.proxy.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] == iid)
             window.table.selectRow(index); self.app.processEvents()
         select(c)
         QTest.mouseClick(window.priority_up, Qt.MouseButton.LeftButton); self.app.processEvents()
         self.assertEqual(list(window.tasks.snapshot()), [a, c, b])
-        self.assertEqual(window.sort_box.currentText(), '执行顺序')
+        self.assertEqual(window.table.horizontalHeader().sortIndicatorSection(), -1)
         self.assertEqual([window.proxy.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] for i in range(3)], [a, c, b])
         self.assertEqual(window.selected()['id'], c)
         QTest.mouseClick(window.priority_up, Qt.MouseButton.LeftButton); self.app.processEvents()

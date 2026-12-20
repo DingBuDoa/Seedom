@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / 'app'))
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PIL import Image
 from blender_sequence import prepare_sequence, clean_solver_cache, SEQUENCE_FORMATS, SEQUENCE_SIZES
-from blender_export import export_blender
+from blender_export import export_blender, project_frame_rate
 from tracker_core import Options, Pipeline, Cancelled
 from workload import source_signature
 from json_store import atomic_write_json
@@ -154,6 +154,28 @@ class PlateTests(unittest.TestCase):
         self.assertTrue(output.is_file())
         self.assertFalse((self.project / 'video').exists())
         self.assertFalse((self.cache / 'database.db').exists())
+
+    def test_project_fps_reaches_blender_command_after_cache_cleanup(self):
+        self.result.update(project_fps=23.976, sampling_fps=0)
+        shutil.rmtree(self.cache)
+        shutil.rmtree(self.source)
+        output = self.project / 'project-rate.blend'
+        def fake_blender(args, label):
+            self.assertEqual(float(args[args.index('--fps') + 1]), 23.976)
+            output.write_bytes(b'blend fixture')
+        with patch.object(self.pipeline, 'command', side_effect=fake_blender):
+            export_blender(self.pipeline, self.result, output, dict(path='blender.exe', fps=60,
+                fps_mode='project', as_mesh=True, suppress_warnings=True, background_images=False,
+                export_sequence=False, point_radius=.005))
+
+    def test_project_fps_uses_sampling_or_original_video_rate(self):
+        self.assertEqual(project_frame_rate(dict(sampling_fps=12, workload={'fps': 59.94})), 12)
+        self.assertEqual(project_frame_rate(dict(sampling_fps=0, workload={'fps': 59.94})), 59.94)
+        self.assertEqual(project_frame_rate(dict(input_type='image_sequence')), 30)
+        with patch('workload.video_info', return_value={'fps': 29.97}):
+            self.assertEqual(project_frame_rate(dict(source=__file__)), 29.97)
+        with self.assertRaisesRegex(ValueError, '项目帧率'):
+            project_frame_rate(dict(source='missing-video.mov'))
 
     def test_failed_blender_keeps_computation_cache(self):
         with patch.object(self.pipeline, 'command', side_effect=RuntimeError('blender failed')):

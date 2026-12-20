@@ -1,9 +1,9 @@
 """Shared, restrained Qt styling and small vector icons."""
-from PySide6.QtCore import QByteArray, Qt, QObject, QEvent
+from PySide6.QtCore import QByteArray, Qt, QObject, QEvent, QCoreApplication, QTranslator, QLibraryInfo
 from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPalette
 from PySide6.QtSvg import QSvgRenderer
 from pathlib import Path
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QAbstractScrollArea, QComboBox, QApplication, QWidget
 import ctypes
 import sys
 
@@ -17,6 +17,22 @@ def inset_numeric_fields(parent):
 LIGHT_STYLE = '''
 QWidget { color: #1c1f26; font-family: "Microsoft YaHei UI"; font-size: 13px; }
 QMainWindow, QWidget#workspace { background: #f4f5f7; }
+QWidget#windowChrome { background: transparent; border: none; }
+QFileDialog#mediaImportDialog { background: transparent; }
+QWidget#mediaImportToolbar { background: #fbfbfc; border-bottom: 1px solid #e3e5e9; }
+QWidget#mediaImportFooter { background: #fbfbfc; border-top: 1px solid #e3e5e9; }
+QFileDialog#mediaImportDialog QToolButton { padding: 0; min-height: 0; border: 1px solid #e3e5e9; border-radius: 7px; background: white; }
+QFileDialog#mediaImportDialog QToolButton:hover { background: #f0f5ff; border-color: #9bbcff; }
+QFileDialog#mediaImportDialog QToolButton:checked { background: #eaf0ff; border-color: #9bbcff; }
+QFileDialog#mediaImportDialog QToolButton:disabled { background: #fafbfc; border-color: #e3e5e9; }
+QFileDialog#mediaImportDialog QComboBox { min-height: 22px; padding-top: 7px; padding-bottom: 7px; }
+QFileDialog#mediaImportDialog QListView, QFileDialog#mediaImportDialog QTreeView { background: white; border: none; outline: 0; selection-background-color: #eaf0ff; selection-color: #1c1f26; }
+QFileDialog#mediaImportDialog QListView::item, QFileDialog#mediaImportDialog QTreeView::item { min-height: 32px; padding: 3px 8px; border: none; }
+QFileDialog#mediaImportDialog QListView::item:hover, QFileDialog#mediaImportDialog QTreeView::item:hover { background: #f0f5ff; }
+QFileDialog#mediaImportDialog QListView::item:selected, QFileDialog#mediaImportDialog QTreeView::item:selected { background: #eaf0ff; color: #1c1f26; }
+QFileDialog#mediaImportDialog QListView#sidebar { background: #fbfbfc; border-right: 1px solid #e3e5e9; }
+QFileDialog#mediaImportDialog QSplitter::handle { background: #e3e5e9; width: 1px; }
+QLabel#windowCaption { color: #1c1f26; font-weight: 600; font-size: 14px; padding: 0 6px; }
 QDialog#taskDialog { background: white; }
 QWidget#taskBody { background: white; }
 QWidget#taskFooter { background: white; border-top: 1px solid #e3e5e9; }
@@ -26,6 +42,10 @@ QWidget#header, QWidget#detail, QDialog { background: white; }
 QWidget#detailSummary { background: transparent; }
 QWidget#recentLogsPanel { background: transparent; }
 QWidget#detailField { background: transparent; }
+QWidget#detailBody, QScrollArea#taskDetailsScroll, QWidget#detailsScrollViewport { background: transparent; }
+QWidget#detailToggleBar { background: transparent; border-top: 1px solid #e3e5e9; }
+QPushButton#detailToggle { background: transparent; border: none; color: #626a76; padding: 0 6px; text-align: left; min-height: 0; }
+QPushButton#detailToggle:hover { color: #2f6bff; background: #f0f5ff; }
 QWidget#taskPreview { background: white; border-left: 1px solid #e3e5e9; }
 QLabel#taskPreviewCanvas { background: #1b1e24; color: #aeb8c7; border-radius: 8px; padding: 18px; }
 QFrame#sourceInput { background: #fafbfc; border: 1px solid #e3e7ee; border-radius: 6px; }
@@ -88,8 +108,6 @@ QPushButton#qualitySegment:checked { background: white; border: 2px solid #1c1f2
 QPushButton#qualitySegment:disabled { color: #a5adb9; background: #f5f6f8; }
 QPushButton#danger { color: #d8443c; }
 QPushButton#iconButton { padding: 0; }
-QComboBox#sortBox { padding-left: 12px; padding-right: 36px; }
-QComboBox#sortBox::drop-down { subcontrol-origin: border; subcontrol-position: top right; width: 30px; border: none; }
 QPushButton#nav { border: 1px solid transparent; background: transparent; text-align: left; padding: 10px 14px; color: #626a76; }
 QPushButton#nav:hover { background: #eff0f3; }
 QPushButton#nav:checked { background: white; border-color: #e3e5e9; color: #1c1f26; font-weight: 600; }
@@ -127,7 +145,27 @@ QCheckBox::indicator { width: 14px; height: 14px; }
 QProgressBar { border: 0; border-radius: 2px; background: #e6e9ef; max-height: 4px; text-align: center; }
 QProgressBar::chunk { background: #2f6bff; border-radius: 2px; }
 QProgressBar#updateProgress { min-height: 8px; max-height: 8px; }
+QProgressBar#taskProgress { min-height: 8px; max-height: 8px; }
 QScrollArea { background: transparent; border: none; }
+QTabWidget#settingsTabs::pane { border: 1px solid #e3e5e9; border-bottom: none; border-radius: 0; background: #fafbfc; top: -1px; }
+QTabWidget#settingsTabs QTabBar { qproperty-drawBase: 0; }
+QTabWidget#settingsTabs QTabBar::tab { background: transparent; color: #7a8391; border: 1px solid transparent; padding: 10px 20px; margin-right: 4px; min-width: 82px; border-radius: 0; border-top-left-radius: 6px; border-top-right-radius: 6px; }
+QTabWidget#settingsTabs QTabBar::tab:hover { color: #1c1f26; background: #eff0f3; border-color: #e3e5e9; }
+QTabWidget#settingsTabs QTabBar::tab:selected { color: #1c1f26; background: #fafbfc; border: 1px solid #e3e5e9; border-bottom-color: #fafbfc; margin-bottom: -1px; font-weight: 600; }
+QWidget#settingsTabPage { background: #fafbfc; }
+QWidget#settingsScrollViewport { background: transparent; }
+QWidget#settingsFooter { background: #fafbfc; border: 1px solid #e3e5e9; border-top: none; border-radius: 0; }
+QLabel#backgroundError { color: #b43c35; }
+QTabWidget#solverSettingsTabs::pane { background: transparent; border: none; }
+QTabWidget#solverSettingsTabs QTabBar::tab { background: transparent; color: #7a8391; border: 1px solid transparent; border-radius: 0; border-top-left-radius: 6px; border-top-right-radius: 6px; padding: 7px 16px; margin: 0 6px 8px 0; min-width: 90px; }
+QTabWidget#solverSettingsTabs QTabBar::tab:selected { background: #fafbfc; color: #1c1f26; border: 1px solid #e3e5e9; font-weight: 600; }
+QTabWidget#solverSettingsTabs QTabBar::tab:hover { color: #1c1f26; background: #eff0f3; border-color: #e3e5e9; }
+QLabel#vggtAssetStatus { font-weight: 600; }
+QLabel#vggtAssetStatus[state="ready"] { color: #16865f; }
+QLabel#vggtAssetStatus[state="missing"] { color: #b43c35; }
+QPushButton#themeCard { background: #ffffff; color: #5a6472; border: 2px solid #e1e4ea; border-radius: 9px; padding: 8px; min-height: 92px; max-height: 92px; font-size: 12px; line-height: 1.4em; }
+QPushButton#themeCard:hover { border-color: #9bbcff; background: #f5f8ff; }
+QPushButton#themeCard:checked { border-color: #2f6bff; background: #f0f5ff; color: #1c1f26; }
 QScrollBar:vertical { background: #f5f6f8; width: 9px; margin: 0; }
 QScrollBar::handle:vertical { background: #ced3dc; min-height: 30px; border-radius: 4px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
@@ -185,6 +223,8 @@ _DARK_COLORS = {
     '#c7ccd5': '#657183', '#16865f': '#38c58d', '#eaf7f1': '#1d4739',
     '#fdecea': '#4b292d', '#a77516': '#d3a34e', '#fff6e3': '#4a3920',
     '#f0f2f5': '#303743', '#a8c9bc': '#487966',
+    '#fafbfc': '#202630', '#e1e4ea': '#3a4350', '#5a6472': '#b7c1cf',
+    '#9bbcff': '#78a7ff', '#f5f8ff': '#202f4a',
 }
 
 
@@ -222,6 +262,67 @@ def style_for_theme(theme):
     return style + _style_suffix()
 
 
+def application_style(theme, wallpaper_active=False):
+    """Build the complete application stylesheet for the selected surface."""
+    style = style_for_theme(theme)
+    if not wallpaper_active:
+        return style
+
+    dark = theme == 'dark'
+    if dark:
+        style += (
+            'QMainWindow#mainWindow QWidget#centralSurface { background: transparent; }'
+            'QMainWindow#mainWindow QWidget#sidebar { background: rgba(31, 36, 45, 188); }'
+            'QMainWindow#mainWindow QWidget#workspace { background: rgba(23, 26, 33, 158); }'
+            'QMainWindow#mainWindow QWidget#header, QMainWindow#mainWindow QWidget#detail, QMainWindow#mainWindow QWidget#settingsSurface { background: rgba(37, 43, 53, 178); }'
+            'QMainWindow#mainWindow QWidget#taskTableArea, QMainWindow#mainWindow QWidget#detailSummary, QMainWindow#mainWindow QWidget#recentLogsPanel { background: transparent; }'
+            'QMainWindow#mainWindow QWidget#taskWorkspaceArea { background: rgba(37, 43, 53, 156); border: 1px solid rgba(255, 255, 255, 28); border-radius: 0; }'
+            'QMainWindow#mainWindow QTableView { background: transparent; }'
+            'QMainWindow#mainWindow QHeaderView, QMainWindow#mainWindow QHeaderView::section { background: rgba(32, 38, 48, 190); }'
+            'QMainWindow#mainWindow QGroupBox { background: rgba(37, 43, 53, 190); }'
+            'QMainWindow#mainWindow QLineEdit, QMainWindow#mainWindow QPlainTextEdit, QMainWindow#mainWindow QComboBox, QMainWindow#mainWindow QSpinBox, QMainWindow#mainWindow QDoubleSpinBox { background: rgba(37, 43, 53, 205); }'
+            'QMainWindow#mainWindow QStatusBar { background: rgba(37, 43, 53, 190); }')
+        tint = 'rgba(37, 43, 53, 190)'
+        tab_hover, tab_border = '#2a313c', '#353d49'
+        edge, text = 'rgba(75, 84, 98, 190)', '#edf1f7'
+        primary_hover = '#5c8df0'
+    else:
+        style += (
+            'QMainWindow#mainWindow QWidget#centralSurface { background: transparent; }'
+            'QMainWindow#mainWindow QWidget#sidebar { background: rgba(251, 251, 252, 178); }'
+            'QMainWindow#mainWindow QWidget#workspace { background: rgba(244, 245, 247, 132); }'
+            'QMainWindow#mainWindow QWidget#header, QMainWindow#mainWindow QWidget#detail, QMainWindow#mainWindow QWidget#settingsSurface { background: rgba(255, 255, 255, 162); }'
+            'QMainWindow#mainWindow QWidget#taskTableArea, QMainWindow#mainWindow QWidget#detailSummary, QMainWindow#mainWindow QWidget#recentLogsPanel { background: transparent; }'
+            'QMainWindow#mainWindow QWidget#taskWorkspaceArea { background: rgba(255, 255, 255, 156); border: 1px solid rgba(255, 255, 255, 120); border-radius: 0; }'
+            'QMainWindow#mainWindow QTableView { background: transparent; }'
+            'QMainWindow#mainWindow QHeaderView, QMainWindow#mainWindow QHeaderView::section { background: rgba(250, 251, 252, 190); }'
+            'QMainWindow#mainWindow QGroupBox { background: rgba(255, 255, 255, 184); }'
+            'QMainWindow#mainWindow QLineEdit, QMainWindow#mainWindow QPlainTextEdit, QMainWindow#mainWindow QComboBox, QMainWindow#mainWindow QSpinBox, QMainWindow#mainWindow QDoubleSpinBox { background: rgba(255, 255, 255, 198); }'
+            'QMainWindow#mainWindow QStatusBar { background: rgba(255, 255, 255, 180); }')
+        tint = 'rgba(255, 255, 255, 190)'
+        tab_hover, tab_border = '#eff0f3', '#e3e5e9'
+        edge, text = 'rgba(227, 229, 233, 210)', '#1c1f26'
+        primary_hover = '#2559db'
+
+    # Keep page contents clear so the selected tab, content and footer read as
+    # one surface over the shared wallpaper layer.
+    style += (
+        'QMainWindow#mainWindow QWidget#settingsTabPage, QMainWindow#mainWindow QScrollArea#settingsTabScroll { background: transparent; }'
+        'QMainWindow#mainWindow QWidget#settingsScrollViewport { background: transparent; }'
+        'QMainWindow#mainWindow QScrollArea#settingsTabScroll QGroupBox { background: transparent; }'
+        'QMainWindow#mainWindow QTabWidget#settingsTabs::pane { background: ' + tint + '; border-color: ' + edge + '; border-radius: 0; }'
+        'QMainWindow#mainWindow QTabWidget#settingsTabs QTabBar::tab:hover { color: ' + text + '; background: ' + tab_hover + '; border-color: ' + tab_border + '; }'
+        'QMainWindow#mainWindow QTabWidget#settingsTabs QTabBar::tab:selected { background: ' + tint + '; border-color: ' + edge + '; border-bottom-color: transparent; }'
+        'QMainWindow#mainWindow QTabWidget#solverSettingsTabs QTabBar::tab:hover { color: ' + text + '; background: ' + tab_hover + '; border-color: ' + tab_border + '; }'
+        'QMainWindow#mainWindow QTabWidget#solverSettingsTabs QTabBar::tab:selected { background: ' + tint + '; border-color: ' + edge + '; }'
+        'QMainWindow#mainWindow QWidget#settingsFooter { background: ' + tint + '; border-color: ' + edge + '; border-radius: 0; }'
+        'QMainWindow#mainWindow QWidget#settingsFooter QPushButton:hover { background: ' + tab_hover + '; border-color: ' + tab_border + '; }'
+        'QMainWindow#mainWindow QWidget#settingsFooter QPushButton#primary:hover { background: ' + primary_hover + '; border-color: ' + primary_hover + '; }'
+        'QMainWindow#mainWindow QWidget#aboutCanvas { background: transparent; }'
+        'QMainWindow#mainWindow QWidget#aboutCard { background: ' + tint + '; }')
+    return style
+
+
 def _native_color(color):
     """Convert #RRGGBB to the COLORREF value expected by DWM."""
     value = QColor(color)
@@ -236,6 +337,8 @@ def apply_native_titlebar_theme(window, theme):
     bar whenever Windows itself is in light mode.
     """
     if sys.platform != 'win32' or not isinstance(window, QWidget):
+        return
+    if window.windowFlags() & Qt.WindowType.FramelessWindowHint:
         return
     try:
         hwnd = int(window.winId())
@@ -264,6 +367,41 @@ class _NativeThemeFilter(QObject):
         if event.type() == QEvent.Type.Show and isinstance(watched, QWidget) and watched.isWindow():
             apply_native_titlebar_theme(watched, self.theme)
         return False
+
+
+class _InputWheelFilter(QObject):
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel and isinstance(watched, QWidget):
+            field = watched
+            while field is not None and not isinstance(field, (QAbstractSpinBox, QComboBox)):
+                field = field.parentWidget()
+            if field is not None and not (isinstance(field, QComboBox) and field.view().isVisible()):
+                # Scroll the containing page, never change a field under the pointer.
+                area = field.parentWidget()
+                while area is not None and not isinstance(area, QAbstractScrollArea):
+                    area = area.parentWidget()
+                if area is not None:
+                    QCoreApplication.sendEvent(area.viewport(), event.clone())
+                event.ignore()
+                return True
+        return False
+
+
+def install_input_wheel_guard(app):
+    if not hasattr(app, '_seedom_input_wheel_filter'):
+        app._seedom_input_wheel_filter = _InputWheelFilter(app)
+        app.installEventFilter(app._seedom_input_wheel_filter)
+
+
+def install_chinese_translation(app):
+    """Translate Qt-owned dialogs, tooltips, filesystem headers and menus."""
+    if hasattr(app, '_seedom_qt_translator'):
+        return
+    translator = QTranslator(app)
+    directory = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    if translator.load('qtbase_zh_CN', directory):
+        app.installTranslator(translator)
+        app._seedom_qt_translator = translator
 
 
 def apply_palette_and_titlebars(app, theme):
@@ -309,6 +447,11 @@ def detect_system_theme(app):
     return 'dark' if app.palette().window().color().lightness() < 128 else 'light'
 
 PATHS = {
+    'back': '<path d="m14 5-7 7 7 7"/>',
+    'forward': '<path d="m10 5 7 7-7 7"/>',
+    'folder-plus': '<path d="M3 7V5h7l2 2h9v13H3zM12 11v6M9 14h6"/>',
+    'grid': '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
+    'list': '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
     'up': '<path d="m6 10 6-6 6 6M12 4v16"/>',
     'down': '<path d="m6 14 6 6 6-6M12 4v16"/>',
     'tasks': '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',

@@ -163,6 +163,9 @@ def import_model(model, output, fps, as_mesh=True, suppress_warnings=True,
     projection_errors = []
     all_ordered_images = sorted(images, key=lambda item: [int(part) if part.isdigit() else part.casefold()
                                for part in re.split(r'(\d+)', item['name'])])
+    vggt_report_path = model / 'vggt-report.json'
+    vggt_report = json.loads(vggt_report_path.read_text(encoding='utf-8')) if vggt_report_path.is_file() else {}
+    focal_context_consensus = vggt_report.get('focal_context_consensus')
     # Blender's render pixel aspect cannot be animated. Preserve the original
     # per-frame intrinsics on the scene, use a robust fixed aspect for rendering,
     # and report the approximation separately from coordinate-conversion error.
@@ -292,6 +295,7 @@ def import_model(model, output, fps, as_mesh=True, suppress_warnings=True,
     bpy.ops.wm.save_as_mainfile(filepath=str(output))
     report = {'blend': str(output), 'registered_frames': len(all_ordered_images), 'points': count,
               'frame_start': scene.frame_start, 'frame_end': scene.frame_end, 'fps': fps,
+              'camera_focal_context_consensus': focal_context_consensus,
               'max_ideal_projection_difference_px': maximum_error,
               'pixel_aspect_approximation_px': aspect_approximation_px,
               'ideal_projection_validation': 'in-frame-reference-rays-v1',

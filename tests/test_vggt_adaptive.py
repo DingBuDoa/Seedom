@@ -14,11 +14,40 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
 import numpy as np
 from vggt_geometry import (fit_camera_similarity, boundary_correction,
-                           blend_boundary_correction, camera_center)
+                           blend_boundary_correction, camera_center,
+                           fuse_context_intrinsics, rewrite_model_intrinsics)
 from vggt_worker import larger_overlap, registration_points, run
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_overlap_focal_consensus_uses_context_weights_without_time_filtering(self):
+        pair = np.asarray([[30., 30., 959., 541., 1.], [32., 32., 961., 539., 3.]])
+        fused = fuse_context_intrinsics(pair)
+        self.assertAlmostEqual(fused[0], 30. ** .25 * 32. ** .75, places=8)
+        self.assertAlmostEqual(fused[2], 960.5, places=8)
+        np.testing.assert_allclose(fuse_context_intrinsics(pair[:1]), pair[0, :4])
+        robust = fuse_context_intrinsics(np.asarray([
+            [30., 30., 960., 540., 1.], [31., 31., 960., 540., 4.],
+            [50., 50., 960., 540., 1.]]))
+        self.assertAlmostEqual(robust[0], 31., places=8)
+
+    def test_fused_focal_updates_only_model_intrinsics(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(dir=ROOT / 'tests/artifacts') as temporary:
+            model = Path(temporary)
+            (model / 'cameras.txt').write_text('1 PINHOLE 1920 1080 30 30 960 540\n', encoding='utf-8')
+            (model / 'images.txt').write_text('1 1 0 0 0 0 0 0 1 frame_000001.jpg\n\n', encoding='utf-8')
+            import struct
+            (model / 'cameras.bin').write_bytes(struct.pack('<QiiQQ4d', 1, 1, 1, 1920, 1080,
+                                                            30., 30., 960., 540.))
+            before = (model / 'images.txt').read_bytes()
+            rewrite_model_intrinsics(model, [(31., 32., 961., 539.)])
+            self.assertEqual((model / 'images.txt').read_bytes(), before)
+            fields = (model / 'cameras.txt').read_text().split()
+            np.testing.assert_allclose(list(map(float, fields[4:])), [31., 32., 961., 539.])
+            values = struct.unpack('<QiiQQ4d', (model / 'cameras.bin').read_bytes())
+            np.testing.assert_allclose(values[5:], [31., 32., 961., 539.])
+
     def test_boundary_correction_is_exact_at_seam_and_fades_out(self):
         old = np.column_stack((np.eye(3), [2., 0., 0.]))
         source = np.column_stack((np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]),

@@ -22,11 +22,15 @@ except ImportError:  # Qt Multimedia Widgets is optional in minimal installs.
     QVideoWidget = None
 
 from tracker_core import Options, Pipeline, VIDEO_EXTENSIONS, IMAGE_EXTENSIONS
-from workload import video_info, image_sequence_info
+from workload import video_info, image_sequence_info, image_info, resolve_input_paths
 from blender_runtime import discover_blenders, probe_blender
 from qt_style import inset_numeric_fields
+from qt_background import BackdropWidget, apply_backdrop
+from qt_chrome import install_window_chrome, RoundedDialog, RADIUS, EDGE
+from qt_media_import import MediaImportDialog, choose_media_files
 from app_info import SOLVER_CHOICES, SOLVER_TOOLTIPS, DEFAULT_SOLVER
 from solver_quality import quality_note
+from solver_preferences import options_for_solver
 
 
 def label(text, name='muted'):
@@ -139,6 +143,7 @@ class VideoInput(QFrame):
         self.setObjectName('sourceInput')
         self.setAcceptDrops(True)
         self._value = ''
+        self._read_only = False
         self._placeholder = '请选择视频或图像序列文件夹'
         self.setFixedHeight(46)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -159,7 +164,9 @@ class VideoInput(QFrame):
             self.display.setToolTip(self._placeholder)
 
     def setPlainText(self, text):
-        self._value = str(text or '').strip()
+        value = str(text or '').strip()
+        changed = value != self._value
+        self._value = value
         paths = [line.strip() for line in self._value.splitlines() if line.strip()]
         if len(paths) > 1:
             shown = f'{paths[0]}  ·  另有 {len(paths) - 1} 个素材'
@@ -171,7 +178,8 @@ class VideoInput(QFrame):
         self.display.setProperty('empty', not bool(self._value))
         self.display.style().unpolish(self.display)
         self.display.style().polish(self.display)
-        self.textChanged.emit()
+        if changed:
+            self.textChanged.emit()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -181,24 +189,24 @@ class VideoInput(QFrame):
     def toPlainText(self):
         return self._value
 
-    def setReadOnly(self, _read_only):
-        # Kept for compatibility with the edit-task path.
-        return None
+    def setReadOnly(self, read_only):
+        self._read_only = bool(read_only)
+        self.setAcceptDrops(not self._read_only)
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if not self._read_only and event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
+        if not self._read_only and event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             super().dragMoveEvent(event)
 
     def dropEvent(self, event):
-        if event.mimeData().hasUrls():
+        if not self._read_only and event.mimeData().hasUrls():
             values = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
             self.setPlainText('\n'.join(values))
             event.acceptProposedAction()
@@ -318,13 +326,12 @@ class PreviewPlayButton(QPushButton):
 
 class DropZone(QFrame):
     """Compact blue drag-and-drop area used by the task dialog."""
-    def __init__(self, file_callback, folder_callback, sequence_callback, drop_callback=None):
+    def __init__(self, file_callback, folder_callback, drop_callback=None, sequence_control=None):
         super().__init__()
         self.setObjectName('dropZone')
         self.setAcceptDrops(True)
         self.file_callback = file_callback
         self.folder_callback = folder_callback
-        self.sequence_callback = sequence_callback
         self.drop_callback = drop_callback
         layout = QVBoxLayout(self); layout.setContentsMargins(14, 10, 14, 10); layout.setSpacing(8)
         top = QHBoxLayout(); top.setSpacing(10)
@@ -338,23 +345,20 @@ class DropZone(QFrame):
         text.addWidget(title); text.addWidget(note)
         top.addLayout(text, 1)
         layout.addLayout(top)
-        actions = QHBoxLayout(); actions.setSpacing(7); actions.addStretch()
+        actions = QHBoxLayout(); actions.setSpacing(7)
+        if sequence_control is not None:
+            actions.addWidget(sequence_control)
+        actions.addStretch()
         self.file_button = QPushButton('选择文件'); self.file_button.setObjectName('dropAction')
-        self.folder_button = QPushButton('选择文件夹批量'); self.folder_button.setObjectName('dropAction')
-        self.sequence_button = QPushButton('选择序列文件夹'); self.sequence_button.setObjectName('dropAction')
-        for control in (self.file_button, self.folder_button, self.sequence_button):
+        self.folder_button = QPushButton('选择文件夹'); self.folder_button.setObjectName('dropAction')
+        self.folder_button.setToolTip('图片文件夹作为图像序列；视频文件夹批量添加视频。')
+        for control in (self.file_button, self.folder_button):
             control.setMinimumWidth(0)
             control.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.file_button.clicked.connect(self.file_callback)
         self.folder_button.clicked.connect(self.folder_callback)
-        self.sequence_button.clicked.connect(self.sequence_callback)
-        actions.addWidget(self.file_button); actions.addWidget(self.folder_button); actions.addWidget(self.sequence_button)
+        actions.addWidget(self.file_button); actions.addWidget(self.folder_button)
         layout.addLayout(actions)
-
-    def set_sequence_mode(self, enabled):
-        self.file_button.setVisible(not enabled)
-        self.folder_button.setVisible(not enabled)
-        self.sequence_button.setVisible(enabled)
 
     def _drop_paths(self, event):
         if not event.mimeData().hasUrls():
@@ -379,9 +383,9 @@ class DropZone(QFrame):
         if not self._drop_paths(event): super().dropEvent(event)
 
 
-class TaskDialog(QDialog):
+class TaskDialog(RoundedDialog):
     def __init__(self, parent, options, job=None, paths=None, blender_records=None, blender_settings=None,
-                 name_validator=None, hardware_profile=None):
+                 name_validator=None, hardware_profile=None, ui_background=None, dark_theme=False, solver_defaults=None):
         super().__init__(parent)
         self.setObjectName('taskDialog')
         self.setWindowTitle('编辑解算任务' if job else '新建解算任务')
@@ -394,22 +398,34 @@ class TaskDialog(QDialog):
         self.blender_scan_pending = queue.Queue()
         self.hardware_profile = dict(hardware_profile or {})
         self.base = options
+        self.solver_defaults = solver_defaults or {}
+        self._last_backend = options.backend
+        self._glomap_smart_lens = (options.smart_lens if options.backend == 'glomap' else
+                                   self.solver_defaults.get('glomap', {}).get('smart_lens', False))
         self.metadata = {}
         self.pending = queue.Queue()
         self.generation = 0
         self.probing = False
+        self.ui_background = dict(ui_background or {})
+        self.dark_theme = bool(dark_theme)
+        self.backdrop = BackdropWidget(self)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        head = QWidget()
+        root.setSpacing(0)
+        root.addWidget(install_window_chrome(self, resizable=False))
+        # Leave the painted outer border intact and round the wallpaper itself;
+        # blurred child layers must not paint square corners behind the frame.
+        self.backdrop.set_corner_radius(RADIUS - EDGE)
+        self.backdrop.setGeometry(self.contentsRect())
+        head = QWidget(); head.setObjectName('taskHeader')
         hl = QVBoxLayout(head)
-        hl.setContentsMargins(24, 20, 24, 14)
-        hl.addWidget(label(self.windowTitle(), 'sectionTitle'))
+        hl.setContentsMargins(24, 8, 24, 14)
         hl.addWidget(label('选择素材、处理方式和输出内容。'))
         root.addWidget(head)
         # The task form owns the only scroll area.  The preview is a fixed
         # side panel: a wide source frame can be letterboxed without stealing
         # width from the controls or moving fields when the window repaints.
-        content = QWidget()
+        content = QWidget(); content.setObjectName('taskContent')
         content_layout = QHBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
@@ -457,6 +473,12 @@ class TaskDialog(QDialog):
             self.preview_video.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.preview_video.setScaledContents(False)
         stage_layout.addWidget(self.preview_video)
+        self.preview_still = QLabel()
+        self.preview_still.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_still.setMinimumSize(0, 0)
+        self.preview_still.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        stage_layout.addWidget(self.preview_still)
+        self.preview_still.hide()
         # QVideoWidget uses a native video surface on Windows.  A child
         # overlay placed on top of it can be hidden by that surface, so keep
         # status text and playback controls in a normal row below the video.
@@ -546,33 +568,28 @@ class TaskDialog(QDialog):
         content_layout.addWidget(preview, 0)
         root.addWidget(content, 1)
         basic, form = form_section('01 · 输入素材')
-        self.input_mode = NoWheelComboBox()
-        self.input_mode.addItem('视频文件', 'video')
-        self.input_mode.addItem('图像序列文件夹', 'image_sequence')
-        saved_input_type = options.input_type or ('image_sequence' if job and Path(job.get('path', '')).is_dir() else 'video')
-        mode_index = self.input_mode.findData(saved_input_type)
-        self.input_mode.setCurrentIndex(mode_index if mode_index >= 0 else 0)
-        self.input_mode.setToolTip('图像序列会直接作为输入图像目录，跳过 FFmpeg 视频拆分。')
-        form.addRow('输入类型', self.input_mode)
+        self.input_type = options.input_type
         self.name = QLineEdit(job.get('name', '') if job else '')
         self.name.setPlaceholderText('留空使用素材名称')
         form.addRow('任务名称', self.name)
         self.source = VideoInput()
         self.source.setObjectName('sourceInput')
         self.source.setPlainText(job['path'] if job else '\n'.join(map(str, paths or [])))
-        if job:
-            self.source.setReadOnly(True)
+        scene_input = bool(job and job.get('scene'))
+        self.source.setReadOnly(scene_input)
+        self.image_sequence_input = QCheckBox('图像序列')
+        self.image_sequence_input.setChecked(options.input_type == 'image_sequence')
+        self.image_sequence_input.setToolTip('勾选后，选择一张图片或文件夹，将同文件夹内的图片按自然顺序作为一个序列导入；不勾选时每张图片独立处理。')
         self.drop_zone = DropZone(
-            self.browse, self.browse_folder, self.browse_sequence,
-            lambda values: self.source.setPlainText('\n'.join(values)),
+            self.browse, self.browse_folder, self._set_source_paths, self.image_sequence_input,
         )
-        self.drop_zone.setEnabled(not bool(job))
+        self.drop_zone.setEnabled(not scene_input)
         form.addRow(self.drop_zone)
         form.addRow('输入素材路径', self.source)
         # Metadata is shown in the fixed preview panel on the right.  Keep a
         # hidden compatibility label because older task integrations accessed
         # ``video_note`` while probing a source.
-        self.video_note = label('正在读取素材信息…' if self.source.toPlainText() else '支持视频文件或图像序列文件夹')
+        self.video_note = label('正在读取素材信息…' if self.source.toPlainText() else '支持图片、视频或图像序列文件夹')
         self.video_note.hide()
         self.output = QLineEdit(options.output_root)
         outrow = QHBoxLayout()
@@ -627,6 +644,7 @@ class TaskDialog(QDialog):
         ])
         form.addRow('计算精度', self.quality)
         self.quality_label = form.labelForField(self.quality)
+        self.processing_form = form
         self.quality_note = label(quality_note(options.solver_quality))
         self.quality.setToolTip(self.quality_note.text())
         self.rate = QualitySelector([
@@ -643,6 +661,7 @@ class TaskDialog(QDialog):
         raterow.addWidget(self.rate, 1)
         raterow.addWidget(self.custom_rate)
         form.addRow('处理帧率', raterow)
+        self.rate_row = raterow
         self.scale = QualitySelector([
             ('默认', 1.), ('0.8×', .8), ('0.5×', .5), ('0.2×', .2),
         ])
@@ -709,13 +728,21 @@ class TaskDialog(QDialog):
         scene_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         for field in (self.points, self.mesh, self.warnings): scene_form.addRow(field)
         self.radius = QDoubleSpinBox(); self.radius.setDecimals(4); self.radius.setRange(.0001, 100)
+        self.radius.setSingleStep(.005)
         self.radius.setValue(default_point_radius({'blender_point_radius': self.current_blender.get(
             'point_radius', defaults.get('blender_point_radius', .005)),
             'blender_point_size_revision': defaults.get('blender_point_size_revision', 0)}))
         scene_form.addRow('渲染点半径', self.radius)
         self.blender_fps = QDoubleSpinBox(); self.blender_fps.setDecimals(3); self.blender_fps.setRange(.01, 240)
         self.blender_fps.setValue(float(self.current_blender.get('fps', defaults.get('blender_fps', 30))))
-        blender_form.addRow('Blender FPS', self.blender_fps)
+        self.fps_follow_project = QCheckBox('和项目保持一致')
+        self.fps_follow_project.setChecked(self.current_blender.get('fps_mode',
+            'custom' if self.current_blender.get('fps') else defaults.get('blender_fps_mode', 'project')) == 'project')
+        self.blender_fps.setEnabled(not self.fps_follow_project.isChecked())
+        self.fps_follow_project.toggled.connect(lambda checked: self.blender_fps.setEnabled(not checked))
+        fps_row = QHBoxLayout(); fps_row.addWidget(self.fps_follow_project); fps_row.addWidget(self.blender_fps, 1)
+        self.fps_follow_project.setToolTip('使用项目实际处理帧率；保留原帧率时跟随源视频。图像序列没有帧率时使用 30 fps。')
+        blender_form.addRow('Blender FPS', fps_row)
         self.frame_start_offset = QSpinBox(); self.frame_start_offset.setRange(0, 10000)
         self.frame_start_offset.setValue(int(self.current_blender.get(
             'frame_start_offset', defaults.get('blender_frame_start_offset', 0))))
@@ -734,9 +761,8 @@ class TaskDialog(QDialog):
         self.rate.selectionChanged.connect(self.update_controls)
         self.scale.selectionChanged.connect(self.update_controls)
         self.backend.currentIndexChanged.connect(self.update_controls)
+        self.backend.currentIndexChanged.connect(lambda: self.debounce.start())
         self.smart_lens.toggled.connect(self.update_controls)
-        self.input_mode.currentIndexChanged.connect(self.update_controls)
-        self.input_mode.currentIndexChanged.connect(lambda: self.debounce.start())
         self.acceleration.toggled.connect(self.update_controls)
         self.sequence.toggled.connect(self.update_controls)
         self.blend.toggled.connect(self.blender_group.setVisible)
@@ -754,7 +780,41 @@ class TaskDialog(QDialog):
         fl.addLayout(row); root.addWidget(foot)
         self.debounce = QTimer(self); self.debounce.setSingleShot(True); self.debounce.setInterval(350)
         self.debounce.timeout.connect(self.probe)
+        self.source.textChanged.connect(self._source_changed)
+        self.image_sequence_input.toggled.connect(self._source_changed)
+        if self.source.toPlainText():
+            self._source_changed()
         self.update_controls()
+        self._apply_dialog_background()
+
+    def done(self, result):
+        # Replacing/confirming a source must release its decoder and file handle.
+        self.debounce.stop()
+        self.generation += 1
+        if hasattr(self, 'poller'):
+            self.poller.stop()
+        self._clear_preview('尚未选择素材')
+        super().done(result)
+
+    def _apply_dialog_background(self):
+        enabled = apply_backdrop(self.backdrop, self.ui_background, self.dark_theme)
+        if enabled:
+            if self.dark_theme:
+                surface = ('QDialog#taskDialog { background: transparent; }'
+                           'QDialog#taskDialog QWidget#taskHeader, QDialog#taskDialog QWidget#taskContent, QDialog#taskDialog QWidget#taskFooter { background: rgba(37, 43, 53, 178); }'
+                           'QDialog#taskDialog QWidget#taskBody, QDialog#taskDialog QScrollArea#taskFormScroll, QDialog#taskDialog QWidget#taskPreview { background: rgba(37, 43, 53, 190); }'
+                           'QDialog#taskDialog QFrame#taskSection, QDialog#taskDialog QFrame#previewInfoCard, QDialog#taskDialog QFrame#sourceInput { background: rgba(37, 43, 53, 170); }')
+            else:
+                surface = ('QDialog#taskDialog { background: transparent; }'
+                           'QDialog#taskDialog QWidget#taskHeader, QDialog#taskDialog QWidget#taskContent, QDialog#taskDialog QWidget#taskFooter { background: rgba(255, 255, 255, 165); }'
+                           'QDialog#taskDialog QWidget#taskBody, QDialog#taskDialog QScrollArea#taskFormScroll, QDialog#taskDialog QWidget#taskPreview { background: rgba(255, 255, 255, 185); }'
+                           'QDialog#taskDialog QFrame#taskSection, QDialog#taskDialog QFrame#previewInfoCard, QDialog#taskDialog QFrame#sourceInput { background: rgba(255, 255, 255, 165); }')
+            self.setStyleSheet(surface)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.backdrop is not None:
+            self.backdrop.setGeometry(self.contentsRect())
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -781,8 +841,9 @@ class TaskDialog(QDialog):
         x = min(max(x, available.left()), available.right() - self.width() + 1)
         y = min(max(y, available.top()), available.bottom() - self.height() + 1)
         self.move(x, y)
-        self.source.textChanged.connect(lambda: self.debounce.start())
-        self.poller = QTimer(self); self.poller.setInterval(100); self.poller.timeout.connect(self.receive); self.poller.start()
+        if not hasattr(self, 'poller'):
+            self.poller = QTimer(self); self.poller.setInterval(100); self.poller.timeout.connect(self.receive)
+        self.poller.start()
         self.update_controls()
         inset_numeric_fields(self)
         if self.source.toPlainText():
@@ -835,6 +896,10 @@ class TaskDialog(QDialog):
             self._clear_preview('视频预览不可用\n仍可继续解算', False)
             return
         self.preview_player.stop()
+        self.preview_still.hide()
+        self.preview_video.show()
+        self.preview_seek.show()
+        self.preview_time.show()
         self.preview_player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
         self.preview_image = None
         self.preview_seek.setRange(0, 0)
@@ -857,17 +922,18 @@ class TaskDialog(QDialog):
         self._paint_preview()
 
     def _paint_preview(self):
-        if not isinstance(self.preview_video, QLabel):
+        canvas = self.preview_still if not self.preview_still.isHidden() else self.preview_video
+        if not isinstance(canvas, QLabel):
             return
         if self.preview_image is None or self.preview_image.isNull():
             return
-        size = self.preview_video.size()
+        size = canvas.size()
         if size.width() <= 0 or size.height() <= 0:
             return
         pixmap = QPixmap.fromImage(self.preview_image).scaled(
             size, Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation)
-        self.preview_video.setPixmap(pixmap)
+        canvas.setPixmap(pixmap)
 
     def _preview_state_changed(self, state):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
@@ -889,6 +955,9 @@ class TaskDialog(QDialog):
             self.preview_player.stop()
             self.preview_player.setSource(QUrl())
         self.preview_image = None
+        self.preview_still.clear()
+        self.preview_still.hide()
+        self.preview_video.show()
         if isinstance(self.preview_video, QLabel):
             self.preview_video.clear()
         self.preview_message.setText(message)
@@ -898,6 +967,19 @@ class TaskDialog(QDialog):
         self.preview_seek.setRange(0, 0)
         self.preview_seek.setEnabled(False)
         self.preview_time.setText('00:00 / 00:00')
+
+    def _load_image_preview(self, path):
+        self._clear_preview('单张图片 · 静态相机')
+        self.preview_seek.hide()
+        self.preview_time.hide()
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            self.preview_message.setText('图片预览不可用，仍可继续解算')
+            return
+        self.preview_video.hide()
+        self.preview_still.show()
+        self.preview_image = pixmap.toImage()
+        self._paint_preview()
 
     def _load_preview(self, path):
         if self.preview_player is None or not path:
@@ -909,32 +991,47 @@ class TaskDialog(QDialog):
         self._set_preview_source(Path(path).resolve())
 
     def paths(self):
-        values = []
-        sequence = self.input_mode.currentData() == 'image_sequence'
-        for line in self.source.toPlainText().splitlines():
-            path = Path(line.strip().strip('"'))
-            if not line.strip():
-                continue
-            if sequence:
-                values.append(path)
-            elif path.is_dir() and not (self.job and self.job.get('scene')):
-                values.extend(sorted((p for p in path.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS), key=lambda p: p.name.casefold()))
-            else:
-                values.append(path)
-        return list(dict.fromkeys(str(p.resolve()) for p in values))
+        values = [line.strip().strip('"') for line in self.source.toPlainText().splitlines() if line.strip()]
+        if self.job and self.job.get('scene'):
+            return list(dict.fromkeys(str(Path(p).resolve()) for p in values))
+        paths, input_type = resolve_input_paths(values, image_sequence=self.image_sequence_input.isChecked())
+        if self.input_type != input_type:
+            self.input_type = input_type
+            self.update_controls()
+        return paths
+
+    def _source_changed(self):
+        # Invalidate an in-flight probe immediately, before the debounce ends.
+        self.generation += 1
+        self.metadata = {}
+        self.confirm.setEnabled(False)
+        try:
+            self.paths()
+            self.error.hide()
+        except (OSError, ValueError) as error:
+            self.error.setText(str(error)); self.error.show()
+        self.debounce.start()
 
     def browse(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, '选择视频', str(Path.home()), '视频 (*.mp4 *.mov *.MOV *.mkv *.avi *.m4v *.webm *.mts *.m2ts *.wmv *.mpg *.mpeg);;所有文件 (*)')
+        directory = str(Path(self.job['path']).parent) if self.job else str(Path.home())
+        paths, sequence = choose_media_files(self, directory,
+            sequence=self.image_sequence_input.isChecked(), single=bool(self.job))
         if paths:
-            self.source.setPlainText('\n'.join(paths))
+            blocked = self.image_sequence_input.blockSignals(True)
+            self.image_sequence_input.setChecked(sequence)
+            self.image_sequence_input.blockSignals(blocked)
+            self._set_source_paths(paths)
+            self._source_changed()
+
+    def _set_source_paths(self, paths):
+        if paths and all(Path(path).suffix.lower() in VIDEO_EXTENSIONS for path in paths):
+            blocked = self.image_sequence_input.blockSignals(True)
+            self.image_sequence_input.setChecked(False)
+            self.image_sequence_input.blockSignals(blocked)
+        self.source.setPlainText('\n'.join(map(str, paths)))
 
     def browse_folder(self):
-        path = QFileDialog.getExistingDirectory(self, '选择视频文件夹')
-        if path:
-            self.source.setPlainText(path)
-
-    def browse_sequence(self):
-        path = QFileDialog.getExistingDirectory(self, '选择图像序列文件夹')
+        path = QFileDialog.getExistingDirectory(self, '选择素材文件夹')
         if path:
             self.source.setPlainText(path)
 
@@ -998,7 +1095,8 @@ class TaskDialog(QDialog):
                 values['resolution'] = f'{int(width)} × {int(height)}'
             frames = info.get('frames')
             if frames:
-                values['frames'] = f'{int(round(float(frames))):,} 帧'
+                values['frames'] = ('1 张图片' if info.get('codec') == 'image' else
+                                    f'{int(round(float(frames))):,} 帧')
             if sequence:
                 values['fps'] = '—'
                 values['duration'] = '—'
@@ -1014,29 +1112,37 @@ class TaskDialog(QDialog):
             self.preview_info_values[key].setText(text)
 
     def probe(self):
+        self.debounce.stop()
         self.generation += 1
         generation = self.generation
         self.metadata = {}
         self.probing = True
         self.confirm.setEnabled(False)
-        self.video_note.setText('正在读取视频信息…')
+        self.video_note.setText('正在读取素材信息…')
         self._set_preview_details()
         try:
             paths = self.paths()
-        except OSError as error:
+        except (OSError, ValueError) as error:
             self.pending.put((generation, {}, str(error)))
             return
+        input_type = self.input_type
+        minimum_frames = 1 if self.backend.currentData() == 'vggt-omega' else 3
+        scene_input = bool(self.job and self.job.get('scene'))
         def work():
             try:
-                if self.job and self.job.get('scene'):
+                if scene_input:
                     infos = {}
-                elif self.input_mode.currentData() == 'image_sequence':
-                    infos = {path: image_sequence_info(path) for path in paths}
+                elif input_type == 'image_sequence':
+                    infos = {path: image_sequence_info(path, minimum_frames) for path in paths}
+                elif input_type == 'image':
+                    infos = {path: image_info(path) for path in paths}
                 else:
+                    if any(Path(path).suffix.lower() not in VIDEO_EXTENSIONS for path in paths):
+                        raise ValueError('请分别添加图片和视频，不要混合选择。')
                     infos = {path: video_info(path, 0) for path in paths}
                 self.pending.put((generation, infos, '' if paths else '请选择输入素材。'))
             except Exception as error:
-                self.pending.put((generation, {}, f'无法读取视频：{error}'))
+                self.pending.put((generation, {}, f'无法读取素材：{error}'))
         threading.Thread(target=work, daemon=True).start()
 
     def receive(self):
@@ -1063,20 +1169,29 @@ class TaskDialog(QDialog):
             self.confirm.setEnabled(True)
             if error:
                 self.video_note.setText(error)
+                self.error.setText(error)
+                self.error.show()
                 self._clear_preview('尚未选择可预览素材')
                 self._set_preview_details()
-            elif self.input_mode.currentData() == 'image_sequence' and len(infos) == 1:
+            else:
+                self.error.hide()
+            if not error and self.input_type == 'image' and len(infos) == 1:
+                path, info = next(iter(infos.items()))
+                self.video_note.setText('单张图片 · 预测深度和静态相机')
+                self._set_preview_details(info, sequence=True)
+                self._load_image_preview(path)
+            elif not error and self.input_type == 'image_sequence' and len(infos) == 1:
                 info = next(iter(infos.values()))
                 self.video_note.setText(f"图像序列 · {int(info['frames'])} 张图片 · 将跳过视频拆分")
                 self._clear_preview('图像序列\n直接读取')
                 self._set_preview_details(info, sequence=True)
-            elif len(infos) == 1:
+            elif not error and len(infos) == 1:
                 path = next(iter(infos))
                 info = next(iter(infos.values()))
                 self.video_note.setText(f"{info['width']} × {info['height']}  ·  {info['fps']:.3f} fps  ·  {info['duration']:.1f} 秒")
                 self._load_preview(path)
                 self._set_preview_details(info)
-            else:
+            elif not error:
                 self.video_note.setText(f'已读取 {len(infos)} 个素材 · 每个素材创建一个独立任务')
                 self._clear_preview(f'{len(infos)} 个素材')
                 self._set_preview_details(count=len(infos))
@@ -1096,9 +1211,22 @@ class TaskDialog(QDialog):
             self.quality.setToolTip(self.quality_note.text())
 
     def update_controls(self, *_):
-        sequence_input = self.input_mode.currentData() == 'image_sequence'
+        backend = self.backend.currentData()
+        single_image = self.input_type == 'image'
+        if single_image and backend != 'vggt-omega':
+            self.backend.setCurrentIndex(self.backend.findData('vggt-omega'))
+            return
+        if backend != self._last_backend:
+            if self._last_backend == 'glomap': self._glomap_smart_lens = self.smart_lens.isChecked()
+            if backend == 'glomap': self.smart_lens.setChecked(self._glomap_smart_lens)
+            self._last_backend = backend
+        sequence_input = self.input_type == 'image_sequence'
+        still_input = sequence_input or single_image
         vggt = self.backend.currentData() == 'vggt-omega'
         self.vggt_note.setVisible(vggt)
+        self.vggt_note.setText('单图深度预测 · 静态相机' if single_image else '实验性研究模型 · 建议先测试单镜头短片')
+        self.vggt_note.setToolTip('仅估计图片可见区域的深度和相机参数，不生成运动轨迹或不可见区域。' if single_image else
+                                 '本地预测相机、焦距和深度；长视频分批对齐，尚无全局 BA 或回环优化。使用 FAIR 非商业研究许可。')
         if vggt and self.smart_lens.isChecked():
             blocked = self.smart_lens.blockSignals(True)
             self.smart_lens.setChecked(False)
@@ -1109,6 +1237,8 @@ class TaskDialog(QDialog):
         self.lens_form.setRowVisible(self.initial_focal, not vggt)
         self.lens_form.setRowVisible(self.scale, not vggt)
         self.quality_label.setText('推理档位' if vggt else '计算精度')
+        self.processing_form.setRowVisible(self.quality, not single_image)
+        self.processing_form.setRowVisible(self.rate_row, not single_image)
         if vggt:
             self.smart_lens.setToolTip('VGGT-Omega 自行预测每帧焦距，不使用 GLOMAP 分段变焦。')
             self.quality.setToolTip('低：384 像素、每批 8 帧；中：512 像素、12 帧；高：512 像素、20 帧。默认沿用当前预设；显存不足时缩小批次。')
@@ -1120,29 +1250,36 @@ class TaskDialog(QDialog):
         rate = min(rates) if rates else None
         for index, threshold in ((1, 30), (2, 60)):
             self.rate.setOptionEnabled(index, rate is not None and rate + .001 >= threshold)
-        self.rate.setOptionEnabled(3, rate is not None and not sequence_input)
+        self.rate.setOptionEnabled(3, rate is not None and not still_input)
         if rate is not None:
             self.custom_rate.setMaximum(min(240, rate))
-        self.rate.setEnabled(not sequence_input)
-        self.custom_rate.setEnabled(not sequence_input)
-        self.scale.setEnabled(not sequence_input and not vggt)
-        self.drop_zone.set_sequence_mode(sequence_input)
-        self.source.setPlaceholderText('拖入图像序列文件夹，或输入目录路径（每行一个）' if sequence_input
-                                       else '拖入视频或视频文件夹，或输入完整路径（每行一个）')
+        self.rate.setEnabled(not still_input)
+        self.custom_rate.setEnabled(not still_input)
+        self.scale.setEnabled(not still_input and not vggt)
+        self.drop_zone.file_button.setText('选择文件')
+        self.source.setPlaceholderText('选择图片，每张图片创建一个独立任务。' if single_image else
+                                       '拖入图像序列文件夹' if sequence_input else '拖入图片、视频或视频文件夹')
+        self.sequence.setText('导出背景图片' if single_image else '保存背景序列帧')
+        self.sequence.setToolTip('保存所选图片作为 Blender 背景，不影响点云预测。' if single_image else
+                                 '序列帧保存在项目 video 文件夹，用于 Blender 背景；不影响解算精度。')
+        self.preview_seek.setVisible(not single_image)
+        self.preview_time.setVisible(not single_image)
         self.acceleration.setEnabled(True)
         self.preview_acceleration.setText('GPU 硬件加速：已启用' if self.acceleration.isChecked() else 'GPU 硬件加速：已关闭，使用 CPU')
         # VGGT predicts its own focal lengths. The experimental segmented
         # zoom option belongs only to the explicitly selected legacy GLOMAP.
-        self.backend.setEnabled(True)
-        self.backend.setToolTip(SOLVER_TOOLTIPS.get(self.backend.currentData(), ''))
-        self.input_mode.setToolTip('图像序列会直接读取文件夹中的图片，跳过 FFmpeg 拆分。' if sequence_input else '视频输入会先由 FFmpeg 抽取为序列帧。')
+        self.backend.setEnabled(not single_image)
+        self.backend.setToolTip('单张图片使用 VGGT-Omega 预测深度和静态相机。' if single_image else SOLVER_TOOLTIPS.get(self.backend.currentData(), ''))
         if len(self.metadata) == 1:
             info = next(iter(self.metadata.values()))
             scale = 1.0 if vggt else self.scale.currentData()
             width, height = info.get('width', 0) or 0, info.get('height', 0) or 0
             w, h = (width, height) if scale == 1 else (max(2, int(width * scale / 2) * 2), max(2, int(height * scale / 2) * 2))
-            self.size_note.setText(f'处理尺寸 {w} × {h} · ' +
+            self.size_note.setText(f'按原图尺寸推理 {width} × {height}（仅对齐模型网格）' if single_image else
+                                   f'处理尺寸 {w} × {h} · ' +
                                    ('模型输入按计算档位缩放' if vggt else 'FFmpeg 缩放，SIFT 最大尺寸独立控制'))
+            if single_image:
+                self.vggt_note.setToolTip('按原图尺寸推理，仅对齐到 16 像素；显存不足时提示失败，不会自动缩图。单图不生成运动轨迹。')
         elif sequence_input:
             self.size_note.setText('图像序列直接读取原始图片；如需缩放请先在外部处理。')
 
@@ -1153,13 +1290,20 @@ class TaskDialog(QDialog):
             paths = self.paths()
             if not paths:
                 raise ValueError('请选择输入素材。')
+            if self.job and len(paths) != 1:
+                raise ValueError('编辑任务时只能选择一张图片、一个视频或一个图像序列文件夹。')
             scene = bool(self.job and self.job.get('scene'))
-            sequence_input = self.input_mode.currentData() == 'image_sequence'
+            sequence_input = self.input_type == 'image_sequence'
+            single_image = self.input_type == 'image'
             if not scene:
                 if sequence_input:
                     if (set(paths) != set(self.metadata) or
                             any(not Path(p).is_dir() or not any(q.is_file() and q.suffix.lower() in IMAGE_EXTENSIONS for q in Path(p).iterdir()) for p in paths)):
                         raise ValueError('图像序列目录无效或没有可读取的图片。')
+                elif single_image:
+                    if (set(paths) != set(self.metadata) or
+                            any(not Path(p).is_file() or Path(p).suffix.lower() not in IMAGE_EXTENSIONS for p in paths)):
+                        raise ValueError('图片路径无效或无法读取，请检查输入素材。')
                 elif (set(paths) != set(self.metadata) or
                       any(not Path(p).is_file() or Path(p).suffix.lower() not in VIDEO_EXTENSIONS for p in paths)):
                     raise ValueError('视频路径无效或无法读取，请检查输入素材。')
@@ -1171,7 +1315,7 @@ class TaskDialog(QDialog):
             fps = self.rate.currentData()
             if fps == -1:
                 fps = self.custom_rate.value()
-            if not sequence_input and fps and (not self.metadata or any(info['fps'] + .001 < fps for info in self.metadata.values())):
+            if not sequence_input and not single_image and fps and (not self.metadata or any(info['fps'] + .001 < fps for info in self.metadata.values())):
                 raise ValueError('处理帧率不能超过任一输入视频的原始帧率。')
             if not self.output.text().strip():
                 raise ValueError('请选择输出目录。')
@@ -1179,18 +1323,23 @@ class TaskDialog(QDialog):
             # a task only opts
             # into hardware acceleration and keeps the selected index.
             selected_gpu = int(getattr(self.base, 'gpu_index', 0))
+            base = self.base
+            if self.solver_defaults and (not self.job or self.backend.currentData() != self.base.backend):
+                base = options_for_solver(self.base, self.solver_defaults, self.backend.currentData())
             quality_values = self.quality.currentData()
             if quality_values:
                 max_size, overlap, solver_quality = quality_values
+                if self.backend.currentData() == 'vggt-omega':
+                    max_size, overlap = base.max_size, base.overlap
             else:
-                max_size = self.base.max_size
-                overlap = self.base.overlap
-                solver_quality = self.base.solver_quality
-            options = Options(**{**asdict(self.base), 'backend': self.backend.currentData(),
+                max_size = base.max_size
+                overlap = base.overlap
+                solver_quality = base.solver_quality
+            options = Options(**{**asdict(base), 'backend': self.backend.currentData(),
                 'output_root': str(Path(self.output.text().strip()).resolve()),
                 'max_size': max_size, 'overlap': overlap,
-                'gpu_min_images': self.base.gpu_min_images, 'camera_mode': self.base.camera_mode,
-                'cuda_decode': self.base.cuda_decode and self.acceleration.isChecked(), 'color': self.base.color,
+                'gpu_min_images': base.gpu_min_images, 'camera_mode': base.camera_mode,
+                'cuda_decode': base.cuda_decode and self.acceleration.isChecked(), 'color': base.color,
                 'glomap_gpu': False,
                 'export_sequence': False,
                 'sequence_original': False,
@@ -1202,8 +1351,8 @@ class TaskDialog(QDialog):
                 'contains_cuts': False,
                 'rotation_only': False,
                 'use_gpu': self.acceleration.isChecked(), 'gpu_index': int(selected_gpu),
-                'input_type': 'image_sequence' if sequence_input else 'video',
-                'fps': 0 if sequence_input else fps,
+                'input_type': self.input_type,
+                'fps': 0 if sequence_input or single_image else fps,
                 'image_scale': 1.0 if sequence_input or self.backend.currentData() == 'vggt-omega' else self.scale.currentData()})
             Pipeline(options).preflight()
             blender = None
@@ -1215,7 +1364,8 @@ class TaskDialog(QDialog):
                     raise ValueError('请先选择 Blender 版本；软件启动后会自动缓存本机版本。')
                 settings = self.blender_settings
                 current_blender = self.current_blender
-                blender = dict(record, fps=self.blender_fps.value(), as_mesh=self.mesh.isChecked(),
+                blender = dict(record, fps=self.blender_fps.value(),
+                                fps_mode='project' if self.fps_follow_project.isChecked() else 'custom', as_mesh=self.mesh.isChecked(),
                                 draw_points=self.points.isChecked(), suppress_warnings=self.warnings.isChecked(),
                                 background_images=self.background.isChecked(), point_radius=self.radius.value(),
                                 frame_start_offset=self.frame_start_offset.value(),
@@ -1228,7 +1378,7 @@ class TaskDialog(QDialog):
             self.error.setText(str(error)); self.error.show()
 
 
-class BlenderDialog(QDialog):
+class BlenderDialog(RoundedDialog):
     def __init__(self, parent, settings, fps=30, opening=False):
         super().__init__(parent)
         self.setWindowTitle('打开 Blender 工程' if opening else 'Blender 导出设置')
@@ -1236,7 +1386,10 @@ class BlenderDialog(QDialog):
         self.result_data = None
         self.settings = dict(settings)
         self.opening = opening
-        layout = QVBoxLayout(self); layout.setContentsMargins(24, 20, 24, 20); layout.setSpacing(12)
+        root = QVBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
+        root.addWidget(install_window_chrome(self, title=self.windowTitle()))
+        body = QWidget(); root.addWidget(body, 1)
+        layout = QVBoxLayout(body); layout.setContentsMargins(24, 20, 24, 20); layout.setSpacing(12)
         record = settings.get('_blender_record') or {}
         records = list(settings.get('blender_records') or [])
         if record.get('path') and not any(
@@ -1264,7 +1417,13 @@ class BlenderDialog(QDialog):
         self.warnings = QCheckBox('隐藏镜头畸变警告'); self.warnings.setChecked(settings.get('blender_suppress_warnings', True))
         from blender_export import default_point_radius
         self.radius = QDoubleSpinBox(); self.radius.setDecimals(4); self.radius.setRange(.0001, 100); self.radius.setValue(default_point_radius(settings))
+        self.radius.setSingleStep(.005)
         self.fps = QDoubleSpinBox(); self.fps.setDecimals(3); self.fps.setRange(.01, 240); self.fps.setValue(float(fps))
+        self.fps_follow_project = QCheckBox('和项目保持一致')
+        self.fps_follow_project.setChecked(settings.get('blender_fps_mode', 'project') == 'project')
+        self.fps.setEnabled(not self.fps_follow_project.isChecked())
+        self.fps_follow_project.toggled.connect(lambda checked: self.fps.setEnabled(not checked))
+        self.fps_follow_project.setToolTip('使用项目实际处理帧率；保留原帧率时跟随源视频。图像序列没有帧率时使用 30 fps。')
         self.frame_start_offset = QSpinBox(); self.frame_start_offset.setRange(0, 10000)
         self.frame_start_offset.setValue(int(settings.get('blender_frame_start_offset', 0)))
         self.frame_start_offset.setSuffix(' 帧')
@@ -1277,7 +1436,9 @@ class BlenderDialog(QDialog):
             }, self.background)
             form.addRow(self.sequence_fields)
             for field in (self.points, self.mesh, self.warnings): form.addRow(field)
-            form.addRow('网格渲染点半径', self.radius); form.addRow('Blender FPS', self.fps)
+            form.addRow('网格渲染点半径', self.radius)
+            fps_row = QHBoxLayout(); fps_row.addWidget(self.fps_follow_project); fps_row.addWidget(self.fps, 1)
+            form.addRow('Blender FPS', fps_row)
             form.addRow('前置空帧', self.frame_start_offset)
             self.frame_start_offset.setToolTip('0 从第 1 帧开始；30 从第 31 帧开始，相机和背景同步偏移。')
             scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1295,7 +1456,8 @@ class BlenderDialog(QDialog):
             return
         if not self.opening and not self.mesh.isChecked() and not self.points.isChecked():
             return
-        self.result_data = dict(record, fps=self.fps.value(), as_mesh=self.mesh.isChecked(),
+        self.result_data = dict(record, fps=self.fps.value(),
+            fps_mode='project' if self.fps_follow_project.isChecked() else 'custom', as_mesh=self.mesh.isChecked(),
             draw_points=self.points.isChecked(), suppress_warnings=self.warnings.isChecked(),
             background_images=self.background.isChecked(), point_radius=self.radius.value(),
             frame_start_offset=self.frame_start_offset.value(), paths=self.settings.get('blender_paths', []),
